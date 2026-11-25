@@ -3,7 +3,7 @@ Description=Railwatch telemetry and history
 After=systemd-udevd.service
 
 [Service]
-Type=simple
+Type=notify
 User=railwatch
 Group=railwatch-read
 SupplementaryGroups=railwatch railwatch-control

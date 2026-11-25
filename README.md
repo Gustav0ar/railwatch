@@ -17,7 +17,7 @@ T and P families are detected but unsupported for telemetry because their layout
 
 Available readings include output power, efficiency, temperature, fan RPM, requested/calculated/actual fan duty, zero-fan state, DC rails, twelve conductor currents, hardware alarms, fault snapshots, runtime counters, and raw safeguard configuration.
 
-Hardware writes are unavailable. Fan mode mapping, safeguard timer units, buzzer switching and persistence have unresolved semantics. The CLI exposes the evidence and qualification status rather than issuing guessed writes. The Windows prototype's interpretation of raw fan mode 1 as manual is contradicted by live firmware-controlled fan changes.
+The native Cooling page supports TS fan mode, requested duty and zero-fan control, plus GPU Safeguard thresholds, a buzzer-switch action and explicit Save to PSU. Settings changes compare the opened values with fresh device state and require matching readback. Device commands require the private control socket. See [PSU control definitions](docs/psu-controls.md) for vendor limits and verification scope.
 
 ## Build and try
 
@@ -48,12 +48,14 @@ Use `railwatch devices` to find the stable device ID. Prices are per **kWh**, wi
 ```sh
 railwatch tariff set --price 1.00 --currency BRL \
   --effective 2026-09-01T00:00:00-03:00
+railwatch tariff currency USD
+railwatch tariff remove --effective 2026-09-01T00:00:00-03:00
 railwatch energy --device-id demo-ai1600ts \
   --from 2026-09-01T00:00:00-03:00 --to 2026-10-01T00:00:00-03:00 \
-  --period day --timezone America/Sao_Paulo --csv september.csv
+  --period day --csv september.csv
 ```
 
-Choose `hour`, `day`, `week`, `month`, or `year`. A new dated price preserves earlier rates. Replacing a rate at the same time requires `--replace`. One currency is supported per history database; currencies are never silently added together.
+Choose `hour`, `day`, `week`, `month`, or `year`; `--timezone` defaults to the system timezone. A new dated price preserves earlier rates. Only one price is allowed per calendar date. The GUI offers date-only entry, editing and removal in the selected timezone. The CLI timestamp option uses the daemon’s system timezone for date uniqueness; replacing a rate at the exact same timestamp requires `--replace`. Currency is a single persistent setting for the history database. Change it above the GUI price history or with `railwatch tariff currency <CODE>`; this relabels every price and cost without exchange conversion. The CLI `tariff set --currency` argument must match that setting, or establishes it when no currency has been configured.
 
 DC output is measured by the PSU. Wall input is estimated as output divided by reported efficiency. Cost uses that estimated wall input. Missing readings, suspend, reconnects and process restarts are not billed as continuous coverage. Rows report observed and priced durations; absent buckets mean no recorded coverage, not zero consumption. This is not a utility revenue meter and does not include fixed charges or taxes.
 

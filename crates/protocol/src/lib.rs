@@ -64,6 +64,24 @@ pub fn response(report: &[u8], opcode: u8, command: u8, length: usize) -> Result
     Ok(&report[2..2 + length])
 }
 
+/// Decode a 32-bit runtime counter. Accept the `0xFE` pattern as 254 s only when an earlier
+/// unambiguous reading plus elapsed whole seconds places the counter at 254 s (±1 s).
+pub fn decode_counter(report: &[u8], command: u8, previous: Option<(u32, u32)>) -> Result<u32> {
+    let report = normalize(report)?;
+    if report[0] != READ || report[1] != command {
+        return Err(Error::EchoMismatch);
+    }
+    if busy_pattern(report) {
+        let continuous = previous.is_some_and(|(prev, elapsed_secs)| {
+            prev < 254 && (253..=255).contains(&prev.saturating_add(elapsed_secs))
+        });
+        if !continuous {
+            return Err(Error::Busy);
+        }
+    }
+    Ok(u32::from_le_bytes(report[2..6].try_into().unwrap()))
+}
+
 #[derive(Clone, Copy)]
 pub enum Scale {
     Base = 1,

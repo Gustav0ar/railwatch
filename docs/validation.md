@@ -14,7 +14,7 @@ Coverage includes:
 
 - Sanitized actual Linux frame decoding and report length/echo validation.
 - Runtime counters with low byte `0xFE`, including the live values that exposed the original sentinel bug.
-- Integer price precision, delayed tariff entry, mid-hour rate changes, all calendar periods, DST's repeated hour, raw-sample pruning, process restart and incomplete pricing.
+- Integer price precision, delayed tariff entry, daily rate changes, duplicate-date rejection, atomic price edits/removals, stale-edit protection and a persistent global currency, all calendar periods, DST's repeated hour, raw-sample pruning, process restart and incomplete pricing.
 - Immediate hardware alarms, delayed software imbalance, no-load behavior and stale readings that cannot clear hardware incidents.
 - Actual daemon and CLI subprocesses over Unix sockets, watch streaming, acknowledgement persistence, active-incident identity across restart, policy revision conflicts, read-socket mutation rejection and explicit disconnect state.
 - A real SQLite write lock held until the bounded queue overflowed. Telemetry, software/hardware alerts and read-only history queries continued; recording and incident evidence recovered after the lock was released.
@@ -91,4 +91,38 @@ Actual pointer input opened the plugin's full-view button, which launched the re
 
 No dangerous cable faults were induced. Hardware alarm cases use deterministic simulated/captured protocol states. Physical cable orientation, threshold calibration under sustained workloads, suspend/resume, USB detach/reconnect, daemon-crash firmware cooling behavior, physical power cycles and models other than this Ai1600TS remain unverified.
 
-Cooling writes, safeguard mutation, buzzer switching, persistence and the kernel driver remain staged work, as described in the plan. Release publishing and kernel submission have not occurred. This is an installed and tested monitoring implementation; the complete upstream roadmap is not finished.
+Physical protection-fault testing, power-cycle persistence verification and the kernel driver remain staged work, as described in the plan. Release publishing and kernel submission have not occurred. This is an installed and tested monitoring implementation; the complete upstream roadmap is not finished.
+
+## Cooling layout A development validation
+
+The native Cooling page now includes fan mode, duty slider and numeric input, zero-fan state, inline review, revert, and readback status. Software-rendered checks covered 1220×850, 900×850 and 2440×1700 at 2× scale, including the expanded review. An isolated simulated daemon accepted a 55% custom-duty request with zero-fan disabled; the rebuilt native GUI read and rendered the resulting settings and telemetry.
+
+Focused transport tests cover the unqualified-profile gate, invalid duty, changed expected settings, preservation of unrelated bytes, failed writes without retry, mismatched readback, and return to firmware control. API tests cover reader-socket rejection, wrong device/session, stale edits, observed telemetry, and restart invalidation. GUI tests cover draft preservation, review/apply, duplicate-click blocking, revert, reconnect invalidation and read-only configuration. Workspace and GUI tests, builds, and Clippy checks passed. These checks used simulation and temporary databases; no installed service, live history or physical PSU setting was changed. This initial validation covered the gated build. The subsequent control fix is documented in `psu-controls.md`.
+
+## Installed TS control fix
+
+The unconditional physical-device gate was reproduced through `CoolingConfiguration`, which returned `writable: false`. After verifying MSI's current DLL definitions and installing the fix, the same Ai1600TS returned `writable: true`, firmware mode 1, zero-fan enabled, and decoded safeguard limits of 12 A and 5.5 A. The rebuilt GUI rendered enabled mode/zero-fan controls and available safeguard, buzzer and save actions. Requested duty remains disabled while firmware mode is selected and becomes editable in Customized duty mode.
+
+Workspace tests, GUI tests, Clippy, release builds and 900/1220 logical-pixel rendering with 2× scaling passed. Isolated API tests exercised all actions, current bounds, stale writes and restart rejection; transport tests checked fractional-limit preservation and readback failures. Installed binary hashes matched the release builds, the daemon remained active with advancing fresh telemetry, and the updated GUI reopened on Cooling. Prices, global currency and retained energy were verified against `/var/backups/railwatch/controls-20260914-140806`.
+
+A proposed temporary 50% physical fan test was rejected by automatic approval review because explicit authorization for the hardware mutation was required. It did not execute. No physical fan, safeguard, buzzer or persistence write was performed during this installation. Physical write behavior and power-cycle persistence remain untested; command definitions, simulated execution and live configuration reads are verified.
+
+## Buzzer response and failure recovery
+
+The user reported an `FE` buzzer response followed by every control becoming disabled. A GUI regression test reproduced that lockout and passed after adding a read-only configuration refresh following command failures. The refresh cancels confirmation and keeps controls available only when settings can be read successfully. Fan drafts survive refresh on the same attachment; failed reads still require a fresh read before editing.
+
+Static inspection of MSI's `Set` receive loop showed that it waits beyond `FE` for a final acknowledgment. A Unix datagram test now exercises the actual `HidDevice::exchange` method with `FE` followed by acknowledgment, and with `FE` alone until the deadline. Both verify exactly one outgoing request. Negative replies and lost replies produce distinct errors; client errors no longer include JSON quoting and the Varlink namespace. Workspace tests, five GUI tests, release builds and Clippy passed. No live PSU writes were used to validate this fix; actual buzzer acceptance remains unconfirmed.
+
+
+## Safeguard draft and save correction
+
+A native GUI regression reproduced Save accepting an unapplied 13 A protection draft while sending the original 12 A settings. Save now blocks pending protection drafts as well as fan drafts. Read-only refresh, failed commands and unrelated successful actions preserve the draft on the same attachment. Protection apply readback clears its draft, revert restores the latest read values, and reconnect replaces the old form.
+
+Six GUI tests passed, including review of 13 A followed by Save carrying the updated expected bytes. The hardware test verifies the vendor encoding `[1, 208, 224, 88, 224, 20, 20, 180]`, retaining 5.5 A and all timers. The isolated daemon API test confirms 13 A readback, range checks, stale-write rejection and Save using the applied state. No physical protection or persistence writes were performed. The reported physical Save rejection is separate from this reproduced GUI defect and remains unverified.
+
+
+## Protection value validation and timer units
+
+A GUI test reproduced invalid 9 A current input reaching confirmation. Shared protection validation now checks current ranges, timer ranges and representability before GUI review and before hardware writes. Seven GUI tests passed. Hardware tests reject both sides of every protection bound without writing, accept every endpoint and an exact fractional current, and retain existing readback checks. Isolated API checks reject invalid ranges, fractional/negative timer values and invalid boolean types, then confirm the device configuration was unchanged.
+
+Timer labels now show seconds in the form, confirmation and diagnostics. The model-specific 20-second trigger behavior and three-minute warning duration are documented with sources and the mapping inference in `psu-controls.md`. No physical faults or PSU writes were used for these checks.

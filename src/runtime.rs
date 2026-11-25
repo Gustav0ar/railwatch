@@ -1,13 +1,17 @@
 //! One hardware owner and a bounded persistence queue keep clients off the polling path.
 use crate::{
-    alerts::{AlertEngine, Incident, Policy},
+    alerts::{AlertEngine, Incident},
     device::{HidDevice, simulated_sample},
     history::History,
     model::{DeviceInfo, Telemetry},
 };
 use anyhow::{Result, ensure};
-pub use railwatch_core::clock::monotonic_ms;
-use serde::{Deserialize, Serialize};
+pub use railwatch_core::{
+    clock::monotonic_ms,
+    cooling::{ApplyCooling, ApplyDevice},
+    model::Snapshot,
+};
+use railwatch_hardware::cooling::SimulatedCooling;
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -26,23 +30,6 @@ const STORAGE_QUEUE_SIZE: usize = 16;
 const MAX_PENDING_EVENTS: usize = 256;
 const MAX_PENDING_EVIDENCE: usize = 2048;
 const MAX_EVIDENCE_WINDOWS: usize = 32;
-#[derive(Clone, Serialize, Deserialize, Default)]
-pub struct Snapshot {
-    pub device: Option<DeviceInfo>,
-    pub telemetry: Option<Telemetry>,
-    pub connected: bool,
-    pub last_error: Option<String>,
-    pub storage_error: Option<String>,
-    pub dropped_samples: u64,
-    pub dropped_incident_updates: u64,
-    pub dropped_evidence_samples: u64,
-    pub truncated_evidence_windows: u64,
-    pub active_incidents: Vec<Incident>,
-    pub policy_revision: u64,
-    pub policy: Policy,
-    pub last_persisted_at_ms: Option<i64>,
-    pub started_at_ms: i64,
-}
 pub type Shared = Arc<Mutex<Snapshot>>;
 enum Persist {
     Sample(Box<Telemetry>, Vec<Incident>, Vec<(String, Telemetry)>),
@@ -54,6 +41,16 @@ pub struct Runtime {
 }
 pub enum DeviceCommand {
     Inspect(mpsc::Sender<Result<serde_json::Value>>),
+    Device {
+        change: ApplyDevice,
+        expires: Instant,
+        reply: mpsc::Sender<Result<serde_json::Value>>,
+    },
+    Cooling {
+        change: Option<ApplyCooling>,
+        expires: Instant,
+        reply: mpsc::Sender<Result<serde_json::Value>>,
+    },
 }
 
 pub fn start(
@@ -84,19 +81,8 @@ pub fn start(
         let mut h = history;
         while let Ok(Persist::Sample(t, events, evidence)) = rx.recv() {
             loop {
-                let result = (|| -> Result<()> {
-                    h.record(&t, MAX_GAP_MS)?;
-                    for event in &events {
-                        h.upsert_incident(event)?;
-                    }
-                    for (id, sample) in &evidence {
-                        h.record_evidence(id, sample)?;
-                    }
-                    if t.sequence % 60 == 0 {
-                        h.prune(t.captured_at_ms)?;
-                    }
-                    Ok(())
-                })();
+                let result =
+                    h.record_batch(&t, MAX_GAP_MS, &events, &evidence, t.sequence % 60 == 0);
                 {
                     let mut s = storage_shared.lock().unwrap();
                     match &result {
@@ -130,16 +116,23 @@ pub fn start(
         // Retained transitions are retried if storage is temporarily backlogged.
         let mut pending_events = vec![];
         let mut pending_evidence = vec![];
+        let mut simulated_cooling = SimulatedCooling::default();
         while !STOP.load(Ordering::Relaxed) {
             let cycle = Instant::now();
-            if let Ok(DeviceCommand::Inspect(reply)) = command_rx.try_recv() {
-                let result = match &mut device {
-                    Some(d) => inspect(d),
-                    None => Err(anyhow::anyhow!(
-                        "hardware is not connected; simulator has no hardware configuration"
-                    )),
-                };
-                let _ = reply.send(result);
+            // Bound pre-sample work to at most one queued command so bursts cannot starve telemetry.
+            if let Ok(command) = command_rx.try_recv() {
+                handle_command(
+                    command,
+                    simulate,
+                    &mut device,
+                    &mut simulated_cooling,
+                    &current_id,
+                    &session,
+                    &live_shared,
+                );
+            }
+            if STOP.load(Ordering::Relaxed) {
+                break;
             }
             if !simulate && device.is_none() {
                 match HidDevice::open(path.as_deref()) {
@@ -167,7 +160,16 @@ pub fn start(
                         s.connected = false;
                         s.last_error = Some(format!("{e:#}"));
                         drop(s);
-                        pause(Duration::from_secs(2));
+                        wait_or_command(
+                            Instant::now() + Duration::from_secs(2),
+                            &command_rx,
+                            simulate,
+                            &mut device,
+                            &mut simulated_cooling,
+                            &current_id,
+                            &session,
+                            &live_shared,
+                        );
                         continue;
                     }
                 }
@@ -214,16 +216,24 @@ pub fn start(
                     if simulate {
                         t.captured_at_ms = chrono::Utc::now().timestamp_millis();
                         t.monotonic_ms = monotonic_ms();
+                        let cooling = simulated_cooling.configuration(&current_id, &session);
+                        let settings = cooling.settings;
+                        t.fan.mode_raw = Some(settings.mode_raw);
+                        t.fan.requested_duty_percent = Some(settings.duty_percent);
+                        t.fan.zero_fan = Some(settings.zero_fan);
+                        let duty =
+                            if cooling.mode == Some(railwatch_core::cooling::CoolingMode::Custom) {
+                                settings.duty_percent
+                            } else {
+                                35
+                            };
+                        t.fan.actual_duty_percent = Some(duty);
+                        t.fan.calculated_duty_percent = Some(duty);
+                        t.fan.rpm = i64::from(duty) * 20;
                     }
                     let policy = {
                         let shared = live_shared.lock().unwrap();
-                        for incident in &shared.active_incidents {
-                            if let Some(i) = engine.active.get_mut(&incident.kind) {
-                                if i.id == incident.id {
-                                    i.acknowledged_at_ms = incident.acknowledged_at_ms;
-                                }
-                            }
-                        }
+                        sync_acknowledgements(&shared, &mut engine);
                         shared.policy.clone()
                     };
                     let events = engine.observe(t, &policy, MAX_GAP_MS);
@@ -269,6 +279,8 @@ pub fn start(
                             pending_evidence = evidence;
                         }
                     }
+                    // Preserve any acknowledgement recorded while observe() ran unlocked.
+                    sync_acknowledgements(&s, &mut engine);
                     s.connected = true;
                     s.last_error = None;
                     s.telemetry = Some(t.clone());
@@ -288,26 +300,41 @@ pub fn start(
                             pending_evidence
                                 .extend(ring.iter().cloned().map(|t| (event.id.clone(), t)));
                         }
-                        let item = Persist::Sample(
-                            Box::new(last.clone()),
-                            std::mem::take(&mut pending_events),
-                            std::mem::take(&mut pending_evidence),
-                        );
-                        if let Err(mpsc::TrySendError::Full(Persist::Sample(_, events, evidence))) =
-                            tx.try_send(item)
-                        {
-                            pending_events = events;
-                            pending_evidence = evidence;
-                            s.storage_error =
-                                Some("storage queue full; incident persistence pending".into());
+                        if !pending_events.is_empty() || !pending_evidence.is_empty() {
+                            let item = Persist::Sample(
+                                Box::new(last.clone()),
+                                std::mem::take(&mut pending_events),
+                                std::mem::take(&mut pending_evidence),
+                            );
+                            if let Err(mpsc::TrySendError::Full(Persist::Sample(
+                                _,
+                                events,
+                                evidence,
+                            ))) = tx.try_send(item)
+                            {
+                                pending_events = events;
+                                pending_evidence = evidence;
+                                s.storage_error =
+                                    Some("storage queue full; incident persistence pending".into());
+                            }
                         }
                     }
+                    sync_acknowledgements(&s, &mut engine);
                     s.active_incidents = engine.active.values().cloned().collect();
                     device = None;
                 }
             }
             sequence += 1;
-            pause(Duration::from_millis(1000).saturating_sub(cycle.elapsed()));
+            wait_or_command(
+                cycle + Duration::from_millis(1000),
+                &command_rx,
+                simulate,
+                &mut device,
+                &mut simulated_cooling,
+                &current_id,
+                &session,
+                &live_shared,
+            );
         }
     });
     Ok(Runtime {
@@ -316,6 +343,132 @@ pub fn start(
         workers: vec![monitor, storage],
     })
 }
+
+fn sync_acknowledgements(shared: &Snapshot, engine: &mut AlertEngine) {
+    for incident in &shared.active_incidents {
+        if incident.acknowledged_at_ms.is_some() {
+            if let Some(active) = engine.active.get_mut(&incident.kind) {
+                if active.id == incident.id {
+                    active.acknowledged_at_ms = incident.acknowledged_at_ms;
+                }
+            }
+        }
+    }
+}
+
+fn handle_command(
+    command: DeviceCommand,
+    simulate: bool,
+    device: &mut Option<HidDevice>,
+    simulated_cooling: &mut SimulatedCooling,
+    current_id: &str,
+    session: &str,
+    live_shared: &Shared,
+) {
+    match command {
+        DeviceCommand::Inspect(reply) => {
+            let result = match device.as_mut() {
+                Some(d) => inspect(d),
+                None => Err(anyhow::anyhow!(
+                    "hardware is not connected; simulator has no hardware configuration"
+                )),
+            };
+            let _ = reply.send(result);
+        }
+        DeviceCommand::Device {
+            change,
+            expires,
+            reply,
+        } => {
+            let result = (|| -> Result<serde_json::Value> {
+                ensure!(
+                    Instant::now() < expires,
+                    "Device request expired. No command was sent."
+                );
+                ensure!(
+                    live_shared.lock().unwrap().connected,
+                    "PSU is disconnected."
+                );
+                let config = if simulate {
+                    simulated_cooling.apply_device(&change, current_id, session)?
+                } else {
+                    device
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("PSU is disconnected"))?
+                        .apply_device(&change, session)?
+                };
+                Ok(serde_json::json!({"configuration":config}))
+            })();
+            let _ = reply.send(result);
+        }
+        DeviceCommand::Cooling {
+            change,
+            expires,
+            reply,
+        } => {
+            let result = (|| -> Result<serde_json::Value> {
+                ensure!(
+                    Instant::now() < expires,
+                    "Cooling request expired before execution. No write was sent."
+                );
+                ensure!(
+                    live_shared.lock().unwrap().connected,
+                    "PSU is disconnected. Read settings after reconnecting."
+                );
+                let config = if simulate {
+                    match change {
+                        Some(change) => simulated_cooling.apply(&change, current_id, session)?,
+                        None => simulated_cooling.configuration(current_id, session),
+                    }
+                } else {
+                    let d = device
+                        .as_mut()
+                        .ok_or_else(|| anyhow::anyhow!("PSU is disconnected"))?;
+                    match change {
+                        Some(change) => d.apply_cooling(&change, session)?,
+                        None => d.cooling_configuration(session)?,
+                    }
+                };
+                Ok(serde_json::json!({"configuration":config}))
+            })();
+            let _ = reply.send(result);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_or_command(
+    deadline: Instant,
+    command_rx: &mpsc::Receiver<DeviceCommand>,
+    simulate: bool,
+    device: &mut Option<HidDevice>,
+    simulated_cooling: &mut SimulatedCooling,
+    current_id: &str,
+    session: &str,
+    live_shared: &Shared,
+) {
+    while !STOP.load(Ordering::Relaxed) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let step = remaining.min(Duration::from_millis(50));
+        match command_rx.recv_timeout(step) {
+            Ok(command) => handle_command(
+                command,
+                simulate,
+                device,
+                simulated_cooling,
+                current_id,
+                session,
+                live_shared,
+            ),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
 // Keep monitoring alive through a prolonged disk failure or alarm storm. Loss is explicit.
 fn bound_pending(
     events: &mut Vec<Incident>,

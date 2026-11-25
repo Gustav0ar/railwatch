@@ -2,6 +2,7 @@
 local snapshot = noctalia.state.get("railwatch.snapshot")
 local history = noctalia.state.get("railwatch.history")
 local series = noctalia.state.get("railwatch.series") or {}
+local serviceError = noctalia.state.get("railwatch.error")
 local historyError = noctalia.state.get("railwatch.history-error")
 local opened = false
 local function label(text, size, color) return ui.label({text = text, color = color or "#ffffff", fontSize = size or 14, maxLines = 3}) end
@@ -25,6 +26,14 @@ local function openGui(incident)
     if incident then command = command .. " --page 2 --incident '" .. tostring(incident):gsub("'", "'\\''") .. "'" end
     noctalia.runAsync(command)
 end
+local function formatCost(bucket)
+    local amount = bucket.cost and tonumber(bucket.cost) or nil
+    if not amount then return "Add a price per kWh" end
+    if bucket.currency and bucket.currency ~= "" then
+        return string.format("%s %.2f", bucket.currency, amount)
+    end
+    return string.format("%.2f", amount)
+end
 local function render()
     if not opened then return end
     local s = snapshot and snapshot.snapshot or nil
@@ -34,6 +43,7 @@ local function render()
         label(s and s.device and s.device.model or "Railwatch", 22),
         ui.button({text = "Open full view", variant = "outline", onClick = function() openGui(nil) end}),
     }), label(stale and "Monitoring interrupted. Readings are frozen." or "Monitoring", 14, stale and "#f4c570" or "#79c5a3")}
+    if serviceError then table.insert(children, label(serviceError, 14, "#ff8096")) end
     if s and s.storage_error then table.insert(children, label("History recording failed: " .. s.storage_error, 15, "#ff8096")) end
     if historyError then table.insert(children, label("History unavailable. Previous totals may be outdated: " .. historyError, 14, "#f4c570")) end
     if s and ((tonumber(s.dropped_incident_updates) or 0) > 0 or (tonumber(s.dropped_evidence_samples) or 0) > 0 or (tonumber(s.truncated_evidence_windows) or 0) > 0) then
@@ -50,7 +60,7 @@ local function render()
     if history then
         local buckets = history.energy and history.energy.buckets or {}
         for _, b in ipairs(buckets) do
-            table.insert(children, label(string.format("Today  %.4f kWh estimated wall · %s %s", b.estimated_input_kwh, b.currency or "", b.cost or "Add a price per kWh"), 20, "#e8cb83"))
+            table.insert(children, label(string.format("Today  %.4f kWh estimated wall · %s", b.estimated_input_kwh, formatCost(b)), 20, "#e8cb83"))
             table.insert(children, label(string.format("%.1f minutes recorded%s", b.output_observed_ms / 60000, b.incomplete_pricing and " · partial pricing" or ""), 13, "#b0b0b0"))
         end
     end
@@ -69,4 +79,5 @@ function onClose() opened = false end
 noctalia.state.watch("railwatch.snapshot", function(v) snapshot = v; render() end)
 noctalia.state.watch("railwatch.history", function(v) history = v; render() end)
 noctalia.state.watch("railwatch.series", function(v) series = v or {}; render() end)
+noctalia.state.watch("railwatch.error", function(v) serviceError = v; render() end)
 noctalia.state.watch("railwatch.history-error", function(v) historyError = v; render() end)

@@ -9,6 +9,206 @@ use std::{
     time::{Duration, Instant},
 };
 struct Daemon(Child);
+#[test]
+fn cooling_configuration_checks_access_identity_and_readback() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start(dir.path(), &[]);
+    let read = dir.path().join("run/monitor.sock");
+    let control = dir.path().join("run/control.sock");
+    assert!(call(&read, "CoolingConfiguration", json!({})).is_err());
+    let started = Instant::now();
+    let config =
+        call(&control, "CoolingConfiguration", json!({})).unwrap()["configuration"].clone();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "control commands must execute without waiting for the next 1 s poll"
+    );
+    assert_eq!(config["writable"], true);
+    let change = json!({"device_id":config["device_id"], "session_id":config["session_id"], "expected":config["settings"], "mode":"custom", "duty_percent":55, "zero_fan":false});
+    assert!(call(&read, "ApplyCooling", change.clone()).is_err());
+    let mut invalid = change.clone();
+    invalid["duty_percent"] = json!(101);
+    assert!(call(&control, "ApplyCooling", invalid).is_err());
+    let mut wrong_device = change.clone();
+    wrong_device["device_id"] = json!("another-device");
+    assert!(call(&control, "ApplyCooling", wrong_device).is_err());
+    let mut old_session = change.clone();
+    old_session["session_id"] = json!("old-attachment");
+    assert!(call(&control, "ApplyCooling", old_session).is_err());
+    let updated = call(&control, "ApplyCooling", change.clone()).unwrap()["configuration"].clone();
+    assert_eq!(updated["mode"], "custom");
+    assert_eq!(updated["settings"]["duty_percent"], 55);
+    assert_eq!(updated["settings"]["zero_fan"], false);
+    assert_eq!(
+        call(&control, "CoolingConfiguration", json!({})).unwrap()["configuration"]["settings"],
+        updated["settings"]
+    );
+    assert!(call(&control, "ApplyCooling", change.clone()).is_err());
+    wait_until(|| {
+        call(&read, "Snapshot", json!({}))
+            .is_ok_and(|v| v["snapshot"]["telemetry"]["fan"]["requested_duty_percent"] == 55)
+    });
+    let mut protection = updated["safeguard"]["settings"].clone();
+    assert_eq!(protection["imbalance_ma"], 5500);
+    protection["overcurrent_ma"] = json!(13000);
+    let device_change = json!({"device_id":config["device_id"],"session_id":config["session_id"],"action":{"kind":"safeguard","expected":updated["safeguard"]["raw"],"settings":protection}});
+    assert!(call(&read, "ApplyDevice", device_change.clone()).is_err());
+    for (field, value) in [
+        ("overcurrent_ma", json!(9999)),
+        ("overcurrent_ma", json!(14001)),
+        ("overcurrent_ma", json!(13001)),
+        ("imbalance_ma", json!(3999)),
+        ("imbalance_ma", json!(8001)),
+        ("overcurrent_delay", json!(4)),
+        ("overcurrent_delay", json!(31)),
+        ("imbalance_delay", json!(4)),
+        ("imbalance_delay", json!(31)),
+        ("warning_time", json!(29)),
+        ("warning_time", json!(241)),
+        ("warning_time", json!(1.5)),
+        ("warning_time", json!(-1)),
+        ("enabled", json!("true")),
+    ] {
+        let mut invalid = device_change.clone();
+        invalid["action"]["settings"][field] = value;
+        assert!(call(&control, "ApplyDevice", invalid).is_err(), "{field}");
+    }
+    assert_eq!(
+        call(&control, "CoolingConfiguration", json!({})).unwrap()["configuration"]["safeguard"],
+        updated["safeguard"]
+    );
+    let protected =
+        call(&control, "ApplyDevice", device_change.clone()).unwrap()["configuration"].clone();
+    assert_eq!(protected["safeguard"]["settings"]["overcurrent_ma"], 13000);
+    assert_eq!(
+        protected["safeguard"]["raw"],
+        json!([1, 208, 224, 88, 224, 20, 20, 180])
+    );
+    assert_eq!(protected["safeguard"]["settings"]["imbalance_ma"], 5500);
+    assert!(call(&control, "ApplyDevice", device_change).is_err());
+    let save = json!({"device_id":config["device_id"],"session_id":config["session_id"],"action":{"kind":"save","expected_fan":protected["settings"],"expected_safeguard":protected["safeguard"]["raw"]}});
+    call(&control, "ApplyDevice", save.clone()).unwrap();
+    let buzzer = json!({"device_id":config["device_id"],"session_id":config["session_id"],"action":{"kind":"buzzer"}});
+    call(&control, "ApplyDevice", buzzer).unwrap();
+    drop(daemon);
+    let _next = start(dir.path(), &[]);
+    assert!(call(&control, "ApplyCooling", change).is_err());
+    assert!(call(&control, "ApplyDevice", save).is_err());
+}
+
+#[test]
+fn daily_price_controls_round_trip_and_require_control_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = start(dir.path(), &[]);
+    let read = dir.path().join("run/monitor.sock");
+    let control = dir.path().join("run/control.sock");
+    let currency = json!({"currency":"BRL","expected":null});
+    assert!(call(&read, "SetCurrency", currency.clone()).is_err());
+    call(&control, "SetCurrency", currency.clone()).unwrap();
+    assert!(call(&control, "SetCurrency", currency).is_err());
+    let request = json!({"date":"2000-01-01","timezone":"America/Sao_Paulo","microcurrency_per_kwh":1_165_000,"original":null});
+    assert!(call(&read, "SaveDailyTariff", request.clone()).is_err());
+    let first = call(&control, "SaveDailyTariff", request.clone()).unwrap()["tariff"].clone();
+    assert!(call(&control, "SaveDailyTariff", request.clone()).is_err());
+    let mut edit = request;
+    edit["original"] = first.clone();
+    edit["date"] = json!("2000-01-02");
+    edit["microcurrency_per_kwh"] = json!(1_200_000);
+    let mut updated = call(&control, "SaveDailyTariff", edit.clone()).unwrap()["tariff"].clone();
+    assert_ne!(updated["effective_at_ms"], first["effective_at_ms"]);
+    assert!(call(&control, "SaveDailyTariff", edit).is_err());
+    assert_eq!(
+        call(&read, "Tariffs", json!({})).unwrap()["tariffs"],
+        json!([updated.clone()])
+    );
+    assert!(call(&read, "RemoveTariff", json!({"original":updated})).is_err());
+    assert!(call(&control, "RemoveTariff", json!({"original":first})).is_err());
+    call(
+        &control,
+        "SetCurrency",
+        json!({"currency":"USD","expected":"BRL"}),
+    )
+    .unwrap();
+    assert!(call(&control, "RemoveTariff", json!({"original":updated})).is_err());
+    updated["currency"] = json!("USD");
+    let prices = call(&read, "Tariffs", json!({})).unwrap();
+    assert_eq!(prices["currency"], "USD");
+    assert_eq!(prices["tariffs"], json!([updated.clone()]));
+    call(&control, "RemoveTariff", json!({"original":updated})).unwrap();
+    assert_eq!(
+        call(&read, "Tariffs", json!({})).unwrap()["tariffs"],
+        json!([])
+    );
+    assert_eq!(
+        call(&read, "Tariffs", json!({})).unwrap()["currency"],
+        "USD"
+    );
+    // Verify CLI tariff currency and remove subcommands end-to-end.
+    let status = Command::new(env!("CARGO_BIN_EXE_railwatch"))
+        .arg("--runtime-dir")
+        .arg(dir.path().join("run"))
+        .args(["tariff", "currency", "EUR"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        call(&read, "Tariffs", json!({})).unwrap()["currency"],
+        "EUR"
+    );
+    let status = Command::new(env!("CARGO_BIN_EXE_railwatch"))
+        .arg("--runtime-dir")
+        .arg(dir.path().join("run"))
+        .args([
+            "tariff",
+            "set",
+            "--price",
+            "0.50",
+            "--currency",
+            "EUR",
+            "--effective",
+            "2026-09-01T00:00:00Z",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = Command::new(env!("CARGO_BIN_EXE_railwatch"))
+        .arg("--runtime-dir")
+        .arg(dir.path().join("run"))
+        .args(["tariff", "remove", "--effective", "2026-09-01T00:00:00Z"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        call(&read, "Tariffs", json!({})).unwrap()["tariffs"],
+        json!([])
+    );
+}
+
+#[test]
+fn daemon_sends_systemd_ready_notification() {
+    use std::os::unix::net::UnixDatagram;
+    let dir = tempfile::tempdir().unwrap();
+    let notify_path = dir.path().join("notify.sock");
+    let notify = UnixDatagram::bind(&notify_path).unwrap();
+    notify
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_railwatchd"))
+        .env("NOTIFY_SOCKET", &notify_path)
+        .args(["--simulate", "--runtime-dir"])
+        .arg(dir.path().join("run"))
+        .arg("--database")
+        .arg(dir.path().join("history.db"))
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let _daemon = Daemon(child);
+    let mut buf = [0u8; 64];
+    let n = notify.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"READY=1");
+    // Socket must already be accepting connections as soon as READY=1 arrives.
+    call(&dir.path().join("run/monitor.sock"), "Snapshot", json!({})).unwrap();
+}
 impl Drop for Daemon {
     fn drop(&mut self) {
         unsafe {
@@ -115,6 +315,20 @@ fn daemon_cli_durability_faults_and_permissions() {
     assert!(
         events.iter().any(|e| e["kind"] == "history"
             && e["incidents"]["incidents"].as_array().unwrap().len() == 3)
+    );
+    let mut stream = UnixStream::connect(&read).unwrap();
+    send(
+        &mut stream,
+        &json!({"method":format!("{INTERFACE}.Watch"),"more":true,"parameters":{"unexpected":1}}),
+    )
+    .unwrap();
+    let mut reader = BufReader::new(stream);
+    let watch_err = read_frame(&mut reader, 1_000_000).unwrap().unwrap();
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&watch_err)
+            .unwrap()
+            .get("error")
+            .is_some()
     );
     let mut stream = UnixStream::connect(&read).unwrap();
     send(

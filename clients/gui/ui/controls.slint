@@ -1,0 +1,82 @@
+import { VerticalBox, HorizontalBox, ScrollView, LineEdit } from "std-widgets.slint";
+export struct MaskedText { text: string, cursor: int }
+export component ActionButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked();
+    height: 36px; min-width: 100px; horizontal-stretch: 0;
+    background: #000; border-width: 1px; border-color: primary || focus.has-focus ? #70b7ff : #444;
+    opacity: enabled ? 1 : 0.45;
+    accessible-role: button; accessible-label: text; accessible-enabled: enabled;
+    accessible-action-default => { if enabled {root.clicked();} }
+    forward-focus: focus;
+    Text { vertical-stretch: 0; text: root.text; color: #fff; horizontal-alignment: center; vertical-alignment: center; font-size: 14px; }
+    TouchArea { width: parent.width; height: parent.height; enabled: root.enabled; clicked => {focus.focus();root.clicked();} }
+    focus := FocusScope { width: 0px; height: 0px; enabled: root.enabled; key-pressed(event) => {if event.text == " " || event.text == "\n" {root.clicked();return accept;} return reject;} }
+}
+
+export component DateField inherits HorizontalBox {
+    in-out property <string> text;
+    in property <string> mask;
+    in property <bool> with-time: true;
+    in property <string> label;
+    private property <string> previous;
+    callback format-input(string, int, string, bool) -> MaskedText;
+    callback pick();
+    height: 38px; min-width: with-time ? 290px : 225px; padding: 0px; spacing: 6px;
+    changed text => { if !edit.has-focus { root.previous = root.text; } }
+    Rectangle {
+        horizontal-stretch: 1; min-width: root.with-time ? 190px : 125px;
+        border-width: 1px; border-color: edit.has-focus ? #70b7ff : #555;
+        Text { x: 8px; width: parent.width - 16px; height: parent.height; text: root.text == "" ? root.mask : ""; color: #b0b0b0; vertical-alignment: center; font-size: 16px; }
+        edit := TextInput {
+            x: 8px; width: parent.width - 16px; height: parent.height;
+            text <=> root.text; color: #fff; font-size: 16px; vertical-alignment: center;
+            single-line: true; accessible-label: root.label;
+            edited => {
+                // Slint 1.17 exposes the byte caret offset; preserve it when separators are inserted.
+                let formatted = root.format-input(self.text, self.cursor-position-byte-offset, root.previous, root.with-time);
+                self.text = formatted.text;
+                self.set-selection-offsets(formatted.cursor, formatted.cursor);
+                root.previous = self.text;
+            }
+        }
+    }
+    ActionButton { text: "Calendar"; min-width: 84px; clicked => { root.pick(); } }
+}
+
+export component SearchSelect inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <string> value;
+    in property <string> label;
+    callback search(string) -> [string];
+    callback selected(string);
+    private property <[string]> options;
+    private property <string> search-query;
+    height: 38px; min-width: 180px;
+    ActionButton {
+        width: parent.width; height: parent.height; text: root.value + " ▾"; enabled:root.enabled;
+        accessible-label: root.label + ": " + root.value;
+        clicked => { root.search-query = ""; root.options = root.search(""); popup.show(); }
+    }
+    popup := PopupWindow {
+        x: 0px; y: root.height; width: max(root.width, 320px); height: 310px;
+        close-policy: close-on-click-outside;
+        forward-focus: search;
+        Rectangle { background: #000; border-width: 1px; border-color: #555;
+            VerticalBox { padding: 10px; spacing: 8px;
+                search := LineEdit { text <=> root.search-query; placeholder-text: "Search " + root.label; accessible-label: "Search " + root.label; edited(value) => {root.options = root.search(value);} }
+                ScrollView {
+                    VerticalBox { padding: 0px; spacing: 4px; alignment: start;
+                        for item in root.options: ActionButton {
+                            text: item; horizontal-stretch: 1;
+                            clicked => {root.selected(item); popup.close();}
+                        }
+                        if root.options.length == 0: Text {text: "No matches"; color: #b0b0b0;}
+                    }
+                }
+            }
+        }
+    }
+}

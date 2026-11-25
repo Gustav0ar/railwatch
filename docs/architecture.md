@@ -7,7 +7,7 @@ Railwatch separates the device protocol, Linux transport, daemon and client cont
 | `crates/protocol` | Fixed-size HID framing, integer decoding and TS report validation | `std`, allocation, unsafe code, OS calls, serialization, database and service API |
 | `crates/hardware` | Linux hidraw discovery, exclusive ownership, bounded transactions, polling and read-only diagnostics | SQLite, tariffs, incidents, socket server and desktop integration |
 | `crates/core` | Userspace telemetry values, pricing validation, calendar boundaries and shared calculations | Hardware access, database and socket server |
-| `crates/client` | Versioned Varlink schema, request framing, bounded replies and client calls | Hardware implementation, database and daemon runtime |
+| `crates/client` | Versioned Varlink schema, request framing, bounded replies, typed DTOs (via `railwatch-core`), and persistent client calls | Hardware implementation, database and daemon runtime |
 | Root `railwatch` crate | Daemon, CLI, service dispatch, storage, incident engine and notifications | Kernel execution |
 | `clients/gui` | Native application using `railwatch-client` and `railwatch-core` | Production dependency on the daemon, hardware or database crates |
 

@@ -1,23 +1,32 @@
 use anyhow::{Context, Result};
+use chrono::TimeZone;
+use chrono_tz::Tz;
 use clap::Parser;
-use railwatch_client::call;
-use railwatch_core::{
-    measurements::imbalance,
-    model::Telemetry,
-    pricing::{Tariff, parse_price},
+use railwatch_client::{
+    Connection, CoolingReply, CurrencyReply, DevicesReply, EnergyReply, EvidenceReply,
+    IncidentsReply, SamplesReply, SnapshotReply, TariffsReply, call, call_typed,
 };
-use serde_json::{Value, json};
+use railwatch_core::{
+    cooling::{ApplyCooling, ApplyDevice, CoolingConfiguration, DeviceAction},
+    measurements::imbalance,
+    pricing::Tariff,
+};
+use serde_json::json;
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
 };
+mod cooling;
+mod energy;
+mod localization;
 slint::include_modules!();
+
 #[derive(Parser)]
 #[command(version)]
 struct Args {
@@ -34,103 +43,175 @@ struct Args {
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(i32).range(0..=4))]
     page: i32,
 }
+
 enum Action {
-    Energy(String, String, String, i32),
-    Tariff(String, String, String),
-    Inspect,
+    Energy(i64, i64, String, i32),
+    Tariff {
+        date: chrono::NaiveDate,
+        timezone: String,
+        rate: i64,
+        original: Option<Tariff>,
+    },
+    RemoveTariff(Tariff),
+    Currency {
+        currency: String,
+        expected: Option<String>,
+    },
+    ReadCooling,
+    ApplyCooling(ApplyCooling),
+    ApplyDevice(ApplyDevice),
     Acknowledge(String),
     Evidence(String),
     Export,
     Incidents,
 }
 
-type UiUpdate = Box<dyn FnOnce(&App) + Send>;
-struct UiUpdates(mpsc::SyncSender<UiUpdate>);
+enum ActionResult {
+    Energy(EnergyReply),
+    CurrencySaved(String),
+    PriceSaved,
+    PriceRemoved,
+    CoolingRead(CoolingConfiguration),
+    CoolingApplied(CoolingConfiguration),
+    DeviceProtection(CoolingConfiguration),
+    DeviceBuzzer(CoolingConfiguration),
+    DeviceSave(CoolingConfiguration),
+    Incidents(IncidentsReply),
+    Evidence(EvidenceReply),
+    Exported(PathBuf),
+}
+
+type UiUpdate = Box<dyn FnOnce(&App, &cooling::SharedCooling) + Send>;
+
+struct UiUpdates {
+    tx: mpsc::SyncSender<UiUpdate>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
 impl UiUpdates {
-    // Backpressure also applies when the UI thread stalls. Closing the window drops the receiver.
+    // Bounded channel applies backpressure when the UI thread stalls;
+    // closing the window drops the receiver and unblocks the worker.
     fn deliver(
         &self,
-        update: impl FnOnce(&App) + Send + 'static,
+        update: impl FnOnce(&App, &cooling::SharedCooling) + Send + 'static,
     ) -> Result<(), mpsc::SendError<UiUpdate>> {
-        self.0.send(Box::new(update))
+        self.tx.send(Box::new(update))?;
+        (self.wake)();
+        Ok(())
     }
 }
 
-fn queue_action(tx: &mpsc::SyncSender<Action>, ui: &slint::Weak<App>, action: Action) {
-    if let Err(error) = tx.try_send(action)
-        && let Some(ui) = ui.upgrade()
-    {
-        ui.set_notice(
-            match error {
-                mpsc::TrySendError::Full(_) => {
-                    "Still processing earlier requests. Try again shortly."
-                }
-                mpsc::TrySendError::Disconnected(_) => {
-                    "The connection worker stopped. Reopen the application."
-                }
+fn queue_action(tx: &mpsc::SyncSender<Action>, ui: &slint::Weak<App>, action: Action) -> bool {
+    match tx.try_send(action) {
+        Ok(()) => true,
+        Err(error) => {
+            if let Some(ui) = ui.upgrade() {
+                ui.set_notice(
+                    match error {
+                        mpsc::TrySendError::Full(_) => {
+                            "Still processing earlier requests. Try again shortly."
+                        }
+                        mpsc::TrySendError::Disconnected(_) => {
+                            "The connection worker stopped. Reopen the application."
+                        }
+                    }
+                    .into(),
+                );
             }
-            .into(),
-        );
+            false
+        }
     }
 }
+
 fn duty(v: Option<u8>) -> String {
     v.map_or("Unavailable".into(), |v| format!("{v}%"))
 }
+
 fn strings(values: Vec<String>) -> ModelRc<slint::SharedString> {
     ModelRc::new(VecModel::from(
         values.into_iter().map(Into::into).collect::<Vec<_>>(),
     ))
 }
-fn date(s: &str) -> Result<i64> {
-    Ok(chrono::DateTime::parse_from_rfc3339(s)?.timestamp_millis())
+
+fn format_timestamp(ms: i64, zone: Tz) -> String {
+    zone.timestamp_millis_opt(ms)
+        .single()
+        .map(|at| {
+            format!(
+                "{} {}",
+                localization::current().date(at.date_naive()),
+                at.format("%H:%M:%S")
+            )
+        })
+        .unwrap_or_else(|| ms.to_string())
 }
-fn update_ui(ui: &App, v: &Value, graph: &[f32]) {
-    let s = &v["snapshot"];
-    let age = s["telemetry"]["monotonic_ms"]
-        .as_u64()
-        .map(|at| railwatch_core::clock::monotonic_ms().saturating_sub(at));
-    let stale = v["stale"].as_bool().unwrap_or(true) || age.is_none_or(|age| age > 3500);
-    ui.set_device_name(s["device"]["model"].as_str().unwrap_or("Railwatch").into());
+
+fn resolve_recorded_device(monitor: &mut Connection) -> Option<String> {
+    monitor
+        .call_typed::<DevicesReply>("Devices", json!({}))
+        .ok()
+        .and_then(|reply| {
+            reply.current.map(|d| d.id).or_else(|| {
+                reply
+                    .recorded
+                    .into_iter()
+                    .max_by_key(|d| d.last_recorded_ms)
+                    .map(|d| d.id)
+            })
+        })
+}
+
+fn update_ui(
+    ui: &App,
+    cooling_state: &cooling::SharedCooling,
+    reply: &SnapshotReply,
+    graph: &[f32],
+) {
+    cooling::check_attachment(ui, cooling_state, reply);
+    let s = &reply.snapshot;
+    let age = s
+        .telemetry
+        .as_ref()
+        .map(|t| railwatch_core::clock::monotonic_ms().saturating_sub(t.monotonic_ms));
+    let stale = reply.stale || age.is_none_or(|age| age > 3500);
+    ui.set_device_name(
+        s.device
+            .as_ref()
+            .map_or("Railwatch", |d| d.model.as_str())
+            .into(),
+    );
     ui.set_stale(stale);
     ui.set_status(if stale {
         "Monitoring interrupted. Readings are frozen.".into()
     } else {
         format!("Monitoring · updated {} ms ago", age.unwrap_or(0)).into()
     });
-    let active = s["active_incidents"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let mut problems = active
+    let mut problems = s
+        .active_incidents
         .iter()
-        .map(|i| i["message"].as_str().unwrap_or("PSU alert").to_string())
+        .map(|i| i.message.clone())
         .collect::<Vec<_>>();
-    if let Some(e) = s["storage_error"].as_str() {
+    if let Some(e) = &s.storage_error {
         problems.push(format!("History recording failed: {e}"));
     }
-    if let Some(e) = s["last_error"].as_str() {
-        problems.push(e.into());
+    if let Some(e) = &s.last_error {
+        problems.push(e.clone());
     }
-    for (key, label) in [
-        ("dropped_incident_updates", "incident updates lost"),
-        ("dropped_evidence_samples", "evidence samples lost"),
-        ("truncated_evidence_windows", "evidence windows shortened"),
+    for (count, label) in [
+        (s.dropped_incident_updates, "incident updates lost"),
+        (s.dropped_evidence_samples, "evidence samples lost"),
+        (s.truncated_evidence_windows, "evidence windows shortened"),
     ] {
-        if let Some(count) = s[key].as_u64().filter(|count| *count > 0) {
+        if count > 0 {
             problems.push(format!("History incomplete: {count} {label}"));
         }
     }
-    ui.set_problem(problems.join(" · ").into());
-    if let Ok(t) = serde_json::from_value::<Telemetry>(s["telemetry"].clone()) {
+    if let Some(t) = &s.telemetry {
         if !t.group_errors.is_empty() {
-            ui.set_problem(
-                format!(
-                    "{} · Some readings unavailable: {}",
-                    problems.join(" · "),
-                    t.group_errors.join("; ")
-                )
-                .into(),
-            );
+            problems.push(format!(
+                "Some readings unavailable: {}",
+                t.group_errors.join("; ")
+            ));
         }
         ui.set_watts(format!("{:.1} W", t.power_uw as f64 / 1e6).into());
         ui.set_efficiency(format!("{:.2}%", t.efficiency_millipercent as f64 / 1000.).into());
@@ -165,133 +246,84 @@ fn update_ui(ui: &App, v: &Value, graph: &[f32]) {
                 ui.set_connector_two_summary(summary.into());
             }
         }
-        ui.set_rails(strings(
+        ui.set_rails(ModelRc::new(VecModel::from(
             t.rails
                 .iter()
-                .map(|r| {
-                    format!(
-                        "{}     {:.3} V     {:.3} A",
-                        r.label,
-                        r.voltage_mv as f64 / 1000.,
-                        r.current_ma as f64 / 1000.
-                    )
+                .map(|r| RailReading {
+                    label: r.label.clone().into(),
+                    volts: format!("{:.3}", r.voltage_mv as f64 / 1000.).into(),
+                    amps: format!("{:.3}", r.current_ma as f64 / 1000.).into(),
+                    // mV × mA gives microwatts; convert before multiplying to avoid integer overflow.
+                    watts: format!("{:.2}", r.voltage_mv as f64 * r.current_ma as f64 / 1e6).into(),
                 })
-                .collect(),
-        ));
-        ui.set_cooling_rows(strings(vec![
-            format!("Fan speed: {} RPM", t.fan.rpm),
-            format!(
-                "Raw mode: {}",
-                t.fan
-                    .mode_raw
-                    .map_or("Unavailable".into(), |v| v.to_string())
-            ),
-            format!(
-                "Requested duty: {}   Calculated: {}   Actual: {}",
-                duty(t.fan.requested_duty_percent),
-                duty(t.fan.calculated_duty_percent),
-                duty(t.fan.actual_duty_percent)
-            ),
-            format!(
-                "Zero fan enabled: {}",
-                t.fan
-                    .zero_fan
-                    .map_or("Unavailable".into(), |v| v.to_string())
-            ),
-        ]));
+                .collect::<Vec<_>>(),
+        )));
+        ui.set_cooling_actual(duty(t.fan.actual_duty_percent).into());
+        ui.set_cooling_demand(duty(t.fan.calculated_duty_percent).into());
     }
+    ui.set_problem(problems.join(" · ").into());
     ui.set_graph(ModelRc::new(VecModel::from(graph.to_vec())));
     ui.set_graph_max(graph.iter().copied().fold(100., f32::max) * 1.1);
+    let device = s.device.as_ref();
+    let capabilities = device
+        .map(|d| d.capabilities.join(", "))
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| "Unavailable".into());
+    let zone = ui.get_timezone().parse::<Tz>().unwrap_or(chrono_tz::UTC);
+    let last_commit = s
+        .last_persisted_at_ms
+        .map_or_else(|| "None".into(), |ms| format_timestamp(ms, zone));
     ui.set_device_rows(strings(vec![
         format!(
             "Identity: {}",
-            s["device"]["id"].as_str().unwrap_or("Unavailable")
+            device.map_or("Unavailable", |d| d.id.as_str())
         ),
         format!(
             "Backend: {}",
-            s["device"]["backend"].as_str().unwrap_or("Unavailable")
+            device.map_or("Unavailable", |d| d.backend.as_str())
         ),
         format!(
             "Firmware revision: {}",
-            s["device"]["revision"].as_str().unwrap_or("Unavailable")
+            device
+                .and_then(|d| d.revision.as_deref())
+                .unwrap_or("Unavailable")
         ),
-        format!("Capabilities: {}", s["device"]["capabilities"]),
-        format!("Policy revision: {}", s["policy_revision"]),
-        format!("History samples dropped: {}", s["dropped_samples"]),
-        format!("Last history commit: {}", s["last_persisted_at_ms"]),
+        format!("Capabilities: {capabilities}"),
+        format!("Policy revision: {}", s.policy_revision),
+        format!("History samples dropped: {}", s.dropped_samples),
+        format!("Last history commit: {last_commit}"),
     ]));
 }
-fn energy_rows(v: &Value) -> Vec<String> {
-    let rows = v["buckets"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    if rows.is_empty() {
-        return vec!["No recorded energy in this range.".into()];
-    }
-    rows.iter()
-        .map(|r| {
-            format!(
-                "{}     {:.6} kWh wall     {:.6} kWh output     {} {}     {:.1} min observed{}",
-                r["period"].as_str().unwrap_or(""),
-                r["estimated_input_kwh"].as_f64().unwrap_or(0.),
-                r["output_kwh"].as_f64().unwrap_or(0.),
-                r["currency"].as_str().unwrap_or(""),
-                r["cost"].as_str().unwrap_or("Unpriced"),
-                r["output_observed_ms"].as_f64().unwrap_or(0.) / 60000.,
-                if r["incomplete_pricing"] == true {
-                    " · partial pricing"
-                } else {
-                    ""
-                }
-            )
-        })
-        .collect()
-}
-fn incident_rows(v: &Value) -> ModelRc<IncidentRow> {
+
+fn incident_rows(reply: &IncidentsReply, zone: Tz) -> ModelRc<IncidentRow> {
     ModelRc::new(VecModel::from(
-        v["incidents"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        reply
+            .incidents
             .iter()
             .map(|i| IncidentRow {
-                id: i["id"].as_str().unwrap_or("").into(),
-                title: i["message"].as_str().unwrap_or("Incident").into(),
+                id: i.id.clone().into(),
+                title: i.message.clone().into(),
                 detail: format!(
                     "{} · {} · {}",
-                    i["source"].as_str().unwrap_or(""),
-                    if i["recovered_at_ms"].is_null() {
+                    i.source,
+                    if i.recovered_at_ms.is_none() {
                         "Active"
                     } else {
                         "Recovered"
                     },
-                    chrono::DateTime::from_timestamp_millis(
-                        i["started_at_ms"].as_i64().unwrap_or(0)
-                    )
-                    .map(|v| v.to_rfc3339())
-                    .unwrap_or_default()
+                    format_timestamp(i.started_at_ms, zone)
                 )
                 .into(),
-                critical: i["severity"] == "critical",
-                acknowledged: !i["acknowledged_at_ms"].is_null(),
+                critical: i.severity == "critical",
+                acknowledged: i.acknowledged_at_ms.is_some(),
             })
             .collect::<Vec<_>>(),
     ))
 }
-fn bind_actions(ui: &App, tx: mpsc::SyncSender<Action>) {
-    let t = tx.clone();
-    let weak = ui.as_weak();
-    ui.on_query_energy(move |a, b, z, p| {
-        queue_action(&t, &weak, Action::Energy(a.into(), b.into(), z.into(), p));
-    });
-    let t = tx.clone();
-    let weak = ui.as_weak();
-    ui.on_save_tariff(move |p, c, e| {
-        queue_action(&t, &weak, Action::Tariff(p.into(), c.into(), e.into()));
-    });
-    let t = tx.clone();
-    let weak = ui.as_weak();
-    ui.on_inspect(move || {
-        queue_action(&t, &weak, Action::Inspect);
-    });
+
+fn bind_actions(ui: &App, cooling_state: cooling::SharedCooling, tx: mpsc::SyncSender<Action>) {
+    energy::bind(ui, tx.clone());
+    cooling::bind(ui, cooling_state, tx.clone());
     let t = tx.clone();
     let weak = ui.as_weak();
     ui.on_acknowledge(move |id| {
@@ -312,6 +344,49 @@ fn bind_actions(ui: &App, tx: mpsc::SyncSender<Action>) {
         queue_action(&tx, &weak, Action::Incidents);
     });
 }
+
+fn push_graph_point(
+    graph: &mut Vec<f32>,
+    last_seq: &mut Option<(String, u64)>,
+    last_session: &mut Option<String>,
+    last_stale: &mut bool,
+    reply: &SnapshotReply,
+) {
+    if reply.stale {
+        if !*last_stale {
+            graph.push(-1.);
+            if graph.len() > 180 {
+                graph.remove(0);
+            }
+            *last_stale = true;
+        }
+        return;
+    }
+    let Some(t) = reply.snapshot.telemetry.as_ref() else {
+        return;
+    };
+    let seq = Some((t.session_id.clone(), t.sequence));
+    if last_session
+        .as_deref()
+        .is_some_and(|prev| prev != t.session_id)
+        && !*last_stale
+    {
+        graph.push(-1.);
+        if graph.len() > 180 {
+            graph.remove(0);
+        }
+    }
+    if seq != *last_seq || *last_stale {
+        graph.push(t.power_uw as f32 / 1e6);
+        if graph.len() > 180 {
+            graph.remove(0);
+        }
+        *last_seq = seq;
+        *last_session = Some(t.session_id.clone());
+        *last_stale = false;
+    }
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let timezone = railwatch_core::calendar::timezone(args.timezone.as_deref())?;
@@ -319,205 +394,283 @@ fn main() -> Result<()> {
         return screenshot(path, args.runtime_dir, args.page, timezone.name());
     }
     let ui = App::new()?;
+    let cooling_state = cooling::new_state();
     ui.set_page(args.page);
-    let (start, end) = railwatch_core::calendar::today(chrono::Utc::now(), timezone)?;
-    let today = chrono::DateTime::from_timestamp_millis(start)
-        .context("invalid start")?
-        .with_timezone(&timezone);
-    let tomorrow = chrono::DateTime::from_timestamp_millis(end)
-        .context("invalid end")?
-        .with_timezone(&timezone);
-    ui.set_timezone(timezone.name().into());
-    ui.set_from(today.to_rfc3339().into());
-    ui.set_to(tomorrow.to_rfc3339().into());
-    ui.set_tariff_effective(today.to_rfc3339().into());
+    let mut default_range = energy::initialize(&ui, timezone)?;
     let (tx, rx) = mpsc::sync_channel(16);
     if let Some(id) = args.incident {
         ui.set_page(2);
         let _ = tx.try_send(Action::Evidence(id));
     }
-    bind_actions(&ui, tx);
+    if args.page == 3 {
+        let _ = tx.try_send(Action::ReadCooling);
+    }
+    bind_actions(&ui, cooling_state.clone(), tx);
+
+    // Coalesced event-loop wakeup: zero idle timer polling while preserving bounded backpressure.
     let (updates_tx, updates_rx) = mpsc::sync_channel::<UiUpdate>(8);
+    let updates_rx = Arc::new(Mutex::new(Some(updates_rx)));
+    let scheduled = Arc::new(AtomicBool::new(false));
     let weak_ui = ui.as_weak();
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(100),
-        move || {
-            if let Some(ui) = weak_ui.upgrade() {
-                for update in updates_rx.try_iter().take(8) {
-                    update(&ui);
+    let drain_rx = updates_rx.clone();
+    let drain_scheduled = scheduled.clone();
+    let drain_cooling = cooling_state.clone();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if drain_scheduled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = weak_ui.clone();
+        let rx = drain_rx.clone();
+        let scheduled = drain_scheduled.clone();
+        let cooling = drain_cooling.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            scheduled.store(false, Ordering::Release);
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let guard = rx.lock().unwrap();
+            if let Some(rx) = guard.as_ref() {
+                for update in rx.try_iter() {
+                    update(&ui, &cooling);
                 }
             }
-        },
-    );
-    let updates = UiUpdates(updates_tx);
+        });
+    });
+    let updates = UiUpdates {
+        tx: updates_tx,
+        wake,
+    };
+
     let running = Arc::new(AtomicBool::new(true));
     let run = running.clone();
     let worker = std::thread::spawn(move || {
         let socket = args.runtime_dir.join("monitor.sock");
         let control = args.runtime_dir.join("control.sock");
+        let mut monitor = Connection::new(socket.clone());
         let mut graph = vec![];
         let mut device = String::new();
-        let mut last_seq = Value::Null;
+        let mut last_seq: Option<(String, u64)> = None;
+        let mut last_session: Option<String> = None;
+        let mut last_stale = false;
         let mut next = Instant::now();
         let mut energy_tick = 0;
+        let mut selected_range: Option<(i64, i64, String, i32)> = None;
         while run.load(Ordering::Relaxed) {
             if Instant::now() >= next {
                 next = Instant::now() + Duration::from_secs(1);
-                match call(&socket, "Snapshot", json!({})) {
-                    Ok(v) => {
-                        device = v["snapshot"]["device"]["id"].as_str().unwrap_or("").into();
-                        let seq = json!([
-                            v["snapshot"]["telemetry"]["session_id"],
-                            v["snapshot"]["telemetry"]["sequence"]
-                        ]);
-                        if seq != last_seq {
-                            graph.push(if v["stale"] == true {
-                                -1.
-                            } else {
-                                v["snapshot"]["telemetry"]["power_uw"]
-                                    .as_f64()
-                                    .unwrap_or(0.) as f32
-                                    / 1e6
-                            });
+                match monitor.call_typed::<SnapshotReply>("Snapshot", json!({})) {
+                    Ok(reply) => {
+                        if let Some(live) = reply.snapshot.device.as_ref() {
+                            device = live.id.clone();
+                        }
+                        push_graph_point(
+                            &mut graph,
+                            &mut last_seq,
+                            &mut last_session,
+                            &mut last_stale,
+                            &reply,
+                        );
+                        let g = graph.clone();
+                        let _ = updates.deliver(move |ui, cooling| {
+                            update_ui(ui, cooling, &reply, &g);
+                        });
+                    }
+                    Err(e) => {
+                        if !last_stale {
+                            graph.push(-1.);
                             if graph.len() > 180 {
                                 graph.remove(0);
                             }
-                            last_seq = seq;
+                            last_stale = true;
                         }
-                        let g = graph.clone();
-                        let _ = updates.deliver(move |ui| update_ui(ui, &v, &g));
-                    }
-                    Err(e) => {
                         let message = format!("Cannot connect to railwatchd: {e:#}");
-                        let _ = updates.deliver(move |ui| {
+                        let _ = updates.deliver(move |ui, _| {
                             ui.set_stale(true);
                             ui.set_status(message.into());
                         });
                     }
                 }
-                if energy_tick % 10 == 0 && !device.is_empty() {
+                if energy_tick % 10 == 0 && run.load(Ordering::Relaxed) {
+                    if device.is_empty()
+                        && let Some(recorded) = resolve_recorded_device(&mut monitor)
+                    {
+                        device = recorded;
+                    }
                     let now = chrono::Utc::now();
-                    let start = railwatch_core::calendar::today(now, timezone)
-                        .map(|(start, _)| start)
-                        .unwrap_or(now.timestamp_millis() / 60000 * 60000);
-                    let end = now.timestamp_millis() / 60000 * 60000 + 60000;
-                    if let Ok(v) = call(
-                        &socket,
-                        "Energy",
-                        json!({"device_id":device,"from_ms":start,"to_ms":end,"period":"day","timezone":timezone.name()}),
-                    ) {
-                        let elapsed = (now.timestamp_millis() - start).max(1) as f64;
-                        let _ = updates.deliver(move |ui| {
-                            if !ui.get_custom_range() {
-                                ui.set_energy_rows(strings(energy_rows(&v)));
-                            }
-                            if let Some(r) = v["buckets"].as_array().and_then(|r| r.last()) {
-                                ui.set_energy(
-                                    format!(
-                                        "{:.4} kWh estimated wall",
-                                        r["estimated_input_kwh"].as_f64().unwrap_or(0.)
-                                    )
-                                    .into(),
-                                );
-                                ui.set_cost(
-                                    format!(
-                                        "{} {}",
-                                        r["currency"].as_str().unwrap_or(""),
-                                        r["cost"].as_str().unwrap_or("Add a price per kWh")
-                                    )
-                                    .into(),
-                                );
-                                ui.set_coverage(
-                                    format!(
-                                        "{:.1} min observed · {:.1}% of today{}",
-                                        r["output_observed_ms"].as_f64().unwrap_or(0.) / 60000.,
-                                        100. * r["output_observed_ms"].as_f64().unwrap_or(0.)
-                                            / elapsed,
-                                        if r["incomplete_pricing"] == true {
-                                            " · partial pricing"
-                                        } else {
-                                            ""
-                                        }
-                                    )
-                                    .into(),
-                                );
+                    if let Ok((day_start, day_end)) = railwatch_core::calendar::today(now, timezone)
+                        && let (Ok(from_text), Ok(to_text)) = (
+                            localization::current().instant(day_start, timezone, true),
+                            localization::current().instant(day_end, timezone, true),
+                        )
+                    {
+                        let next_default = (from_text, to_text);
+                        if next_default != default_range {
+                            let prev = std::mem::replace(&mut default_range, next_default.clone());
+                            let _ = updates.deliver(move |ui, _| {
+                                energy::sync_default_range(ui, &prev, &next_default);
+                            });
+                        }
+                    }
+                    if !device.is_empty() {
+                        let start = railwatch_core::calendar::today(now, timezone)
+                            .map(|(start, _)| start)
+                            .unwrap_or(now.timestamp_millis() / 60000 * 60000);
+                        let end = now.timestamp_millis() / 60000 * 60000 + 60000;
+                        if let Ok(reply) = monitor.call_typed::<EnergyReply>(
+                            "Energy",
+                            json!({"device_id":device,"from_ms":start,"to_ms":end,"period":"day","timezone":timezone.name()}),
+                        ) {
+                            let elapsed = (now.timestamp_millis() - start).max(1) as f64;
+                            let _ = updates.deliver(move |ui, _| {
+                                if !ui.get_custom_range() {
+                                    ui.set_energy_rows(energy::rows(&reply));
+                                }
+                                energy::apply_today(ui, &reply, Some(elapsed));
+                            });
+                        }
+                        if run.load(Ordering::Relaxed)
+                            && let Some((from, to, zone, period)) = &selected_range
+                            && let Ok(reply) = monitor.call_typed::<EnergyReply>(
+                                "Energy",
+                                json!({"device_id":device,"from_ms":from,"to_ms":to,"timezone":zone,"period":(["hour","day","week","month","year"][*period as usize])}),
+                            )
+                        {
+                            let _ = updates.deliver(move |ui, _| {
+                                ui.set_energy_rows(energy::rows(&reply));
+                            });
+                        }
+                    }
+                    if run.load(Ordering::Relaxed)
+                        && let Ok(reply) = monitor.call_typed::<TariffsReply>("Tariffs", json!({}))
+                    {
+                        let _ = updates.deliver(move |ui, _| {
+                            if let Err(e) = energy::apply_tariffs(ui, &reply) {
+                                ui.set_price_error(format!("{e:#}").into());
                             }
                         });
                     }
-                    if let Ok(v) = call(&socket, "Tariffs", json!({})) {
-                        let _ = updates.deliver(move |ui| {
-                            ui.set_tariff_rows(strings(
-                                v["tariffs"]
-                                    .as_array()
-                                    .map(Vec::as_slice)
-                                    .unwrap_or(&[])
-                                    .iter()
-                                    .map(|r| {
-                                        format!(
-                                            "{}  {:.6} per kWh  from {}",
-                                            r["currency"].as_str().unwrap_or(""),
-                                            r["microcurrency_per_kwh"].as_f64().unwrap_or(0.) / 1e6,
-                                            chrono::DateTime::from_timestamp_millis(
-                                                r["effective_at_ms"].as_i64().unwrap_or(0)
-                                            )
-                                            .map(|t| t.to_rfc3339())
-                                            .unwrap_or_default()
-                                        )
-                                    })
-                                    .collect(),
-                            ))
+                    if run.load(Ordering::Relaxed)
+                        && let Ok(reply) =
+                            monitor.call_typed::<IncidentsReply>("Incidents", json!({"limit":50}))
+                    {
+                        let _ = updates.deliver(move |ui, _| {
+                            let zone = ui.get_timezone().parse::<Tz>().unwrap_or(chrono_tz::UTC);
+                            ui.set_incidents(incident_rows(&reply, zone));
                         });
-                    }
-                    if let Ok(v) = call(&socket, "Incidents", json!({"limit":50})) {
-                        let _ = updates.deliver(move |ui| ui.set_incidents(incident_rows(&v)));
                     }
                 }
                 energy_tick += 1;
             }
             if let Ok(action) = rx.recv_timeout(Duration::from_millis(50)) {
-                let result = (|| -> Result<(String, Value)> {
+                let energy_action = matches!(&action, Action::Energy(..));
+                let cooling_mutation =
+                    matches!(&action, Action::ApplyCooling(_) | Action::ApplyDevice(_));
+                let cooling_action = matches!(
+                    &action,
+                    Action::ReadCooling | Action::ApplyCooling(_) | Action::ApplyDevice(_)
+                );
+                let price_action = matches!(
+                    &action,
+                    Action::Tariff { .. } | Action::RemoveTariff(_) | Action::Currency { .. }
+                );
+                let result = (|| -> Result<ActionResult> {
                     match action {
-                        Action::Energy(a, b, z, p) => Ok((
-                            "energy".into(),
-                            call(
-                                &socket,
+                        Action::Energy(from, to, zone, period) => {
+                            if device.is_empty()
+                                && let Some(recorded) = resolve_recorded_device(&mut monitor)
+                            {
+                                device = recorded;
+                            }
+                            anyhow::ensure!(
+                                !device.is_empty(),
+                                "No recorded device available for energy history."
+                            );
+                            let unit = ["hour", "day", "week", "month", "year"]
+                                .get(period as usize)
+                                .context("Invalid period")?;
+                            let reply = monitor.call_typed::<EnergyReply>(
                                 "Energy",
-                                json!({"device_id":device,"from_ms":date(&a)?,"to_ms":date(&b)?,"timezone":z,"period":(["hour","day","week","month","year"].get(p as usize).context("invalid period")?)}),
-                            )?,
-                        )),
-                        Action::Tariff(p, c, e) => {
+                                json!({"device_id":device,"from_ms":from,"to_ms":to,"timezone":zone,"period":unit}),
+                            )?;
+                            selected_range = Some((from, to, zone, period));
+                            Ok(ActionResult::Energy(reply))
+                        }
+                        Action::Tariff {
+                            date,
+                            timezone,
+                            rate,
+                            original,
+                        } => {
                             call(
                                 &control,
-                                "SetTariff",
-                                json!({"tariff":Tariff{effective_at_ms:date(&e)?,microcurrency_per_kwh:parse_price(&p)?,currency:c}}),
+                                "SaveDailyTariff",
+                                json!({"date":date,"timezone":timezone,"microcurrency_per_kwh":rate,"original":original}),
                             )?;
-                            Ok((
-                                "Price saved. Recorded energy will use this dated rate.".into(),
-                                Value::Null,
-                            ))
+                            energy_tick = 0;
+                            next = Instant::now();
+                            Ok(ActionResult::PriceSaved)
                         }
-                        Action::Inspect => {
-                            Ok(("inspect".into(), call(&control, "Inspect", json!({}))?))
+                        Action::Currency { currency, expected } => {
+                            let reply: CurrencyReply = call_typed(
+                                &control,
+                                "SetCurrency",
+                                json!({"currency":currency,"expected":expected}),
+                            )?;
+                            energy_tick = 0;
+                            next = Instant::now();
+                            Ok(ActionResult::CurrencySaved(reply.currency))
+                        }
+                        Action::RemoveTariff(original) => {
+                            call(&control, "RemoveTariff", json!({"original":original}))?;
+                            energy_tick = 0;
+                            next = Instant::now();
+                            Ok(ActionResult::PriceRemoved)
+                        }
+                        Action::ReadCooling => {
+                            let reply: CoolingReply =
+                                call_typed(&control, "CoolingConfiguration", json!({}))?;
+                            Ok(ActionResult::CoolingRead(reply.configuration))
+                        }
+                        Action::ApplyCooling(change) => {
+                            let reply: CoolingReply = call_typed(
+                                &control,
+                                "ApplyCooling",
+                                serde_json::to_value(change)?,
+                            )?;
+                            Ok(ActionResult::CoolingApplied(reply.configuration))
+                        }
+                        Action::ApplyDevice(change) => {
+                            let action_kind = match change.action {
+                                DeviceAction::Safeguard { .. } => 0,
+                                DeviceAction::Buzzer => 1,
+                                DeviceAction::Save { .. } => 2,
+                            };
+                            let reply: CoolingReply =
+                                call_typed(&control, "ApplyDevice", serde_json::to_value(change)?)?;
+                            Ok(match action_kind {
+                                0 => ActionResult::DeviceProtection(reply.configuration),
+                                1 => ActionResult::DeviceBuzzer(reply.configuration),
+                                _ => ActionResult::DeviceSave(reply.configuration),
+                            })
                         }
                         Action::Acknowledge(id) => {
                             call(&control, "Acknowledge", json!({"id":id}))?;
-                            Ok((
-                                "incidents".into(),
-                                call(&socket, "Incidents", json!({"limit":50}))?,
-                            ))
+                            let reply = monitor
+                                .call_typed::<IncidentsReply>("Incidents", json!({"limit":50}))?;
+                            Ok(ActionResult::Incidents(reply))
                         }
-                        Action::Incidents => Ok((
-                            "incidents".into(),
-                            call(&socket, "Incidents", json!({"limit":50}))?,
-                        )),
-                        Action::Evidence(id) => Ok((
-                            "evidence".into(),
-                            call(&socket, "Evidence", json!({"id":id}))?,
-                        )),
+                        Action::Incidents => {
+                            let reply = monitor
+                                .call_typed::<IncidentsReply>("Incidents", json!({"limit":50}))?;
+                            Ok(ActionResult::Incidents(reply))
+                        }
+                        Action::Evidence(id) => {
+                            let reply = monitor
+                                .call_typed::<EvidenceReply>("Evidence", json!({"id":id}))?;
+                            Ok(ActionResult::Evidence(reply))
+                        }
                         Action::Export => {
-                            let v = call(&socket, "Snapshot", json!({}))?;
+                            let v = monitor.call_value("Snapshot", json!({}))?;
                             let dir = std::env::var_os("HOME")
                                 .map(PathBuf::from)
                                 .context("HOME unavailable")?;
@@ -526,23 +679,167 @@ fn main() -> Result<()> {
                                 chrono::Utc::now().format("%Y%m%dT%H%M%S%3f")
                             ));
                             std::fs::write(&path, serde_json::to_vec_pretty(&v)?)?;
-                            Ok((format!("Exported {}", path.display()), Value::Null))
+                            Ok(ActionResult::Exported(path))
                         }
                     }
                 })();
-                let _=updates.deliver(move|ui|match result{Ok((kind,v))=>match kind.as_str(){"inspect"=>{let raw=v["safeguard_report"].as_array().map(Vec::as_slice).unwrap_or(&[]);let payload=raw.iter().skip(2).take(8).map(Value::to_string).collect::<Vec<_>>().join(", ");ui.set_configuration_detail(format!("Safeguard configuration bytes: {payload}. Timer units and write semantics are unqualified.").into());ui.set_notice("Device settings read successfully.".into());},"energy"=>ui.set_energy_rows(strings(energy_rows(&v))),"incidents"=>ui.set_incidents(incident_rows(&v)),"evidence"=>{let rows=v["samples"].as_array().map(Vec::as_slice).unwrap_or(&[]);ui.set_incident_detail(format!("{} retained readings. First: {}. Last: {}. Export full evidence with railwatch evidence <incident-id> --json.",rows.len(),rows.first().map(|r|r["captured_at_ms"].to_string()).unwrap_or_default(),rows.last().map(|r|r["captured_at_ms"].to_string()).unwrap_or_default()).into());},_=>ui.set_notice(format!("{kind} {}",if v.is_null(){String::new()}else{v.to_string()}).into())},Err(e)=>ui.set_notice(format!("{e:#}").into())});
+                let refreshed_cooling = if cooling_mutation && result.is_err() {
+                    call_typed::<CoolingReply>(&control, "CoolingConfiguration", json!({}))
+                        .ok()
+                        .map(|reply| reply.configuration)
+                } else {
+                    None
+                };
+                let _ = updates.deliver(move |ui, cooling| match result {
+                    Ok(outcome) => match outcome {
+                        ActionResult::CoolingRead(config) => {
+                            if let Err(e) =
+                                cooling::receive(ui, cooling, config, cooling::Update::Refresh)
+                            {
+                                cooling::failed(ui, cooling, format!("{e:#}"));
+                            }
+                        }
+                        ActionResult::CoolingApplied(config) => {
+                            if let Err(e) =
+                                cooling::receive(ui, cooling, config, cooling::Update::FanApplied)
+                            {
+                                cooling::failed(ui, cooling, format!("{e:#}"));
+                            }
+                        }
+                        ActionResult::DeviceProtection(config) => {
+                            if let Err(e) = cooling::receive(
+                                ui,
+                                cooling,
+                                config,
+                                cooling::Update::SafeguardApplied,
+                            ) {
+                                cooling::failed(ui, cooling, format!("{e:#}"));
+                            } else {
+                                ui.set_cooling_notice(
+                                    "Protection settings match device readback.".into(),
+                                );
+                            }
+                        }
+                        ActionResult::DeviceBuzzer(config) => {
+                            if let Err(e) = cooling::receive(
+                                ui,
+                                cooling,
+                                config,
+                                cooling::Update::ActionAcknowledged,
+                            ) {
+                                cooling::failed(ui, cooling, format!("{e:#}"));
+                            } else {
+                                ui.set_cooling_notice(
+                                    "Buzzer-switch command acknowledged. The device does not report its on/off state."
+                                        .into(),
+                                );
+                            }
+                        }
+                        ActionResult::DeviceSave(config) => {
+                            if let Err(e) = cooling::receive(
+                                ui,
+                                cooling,
+                                config,
+                                cooling::Update::ActionAcknowledged,
+                            ) {
+                                cooling::failed(ui, cooling, format!("{e:#}"));
+                            } else {
+                                ui.set_cooling_notice("Save command acknowledged by PSU.".into());
+                            }
+                        }
+                        ActionResult::Energy(reply) => {
+                            ui.set_energy_rows(energy::rows(&reply));
+                            ui.set_range_error("".into());
+                        }
+                        ActionResult::CurrencySaved(currency) => {
+                            ui.set_billing_currency(currency.as_str().into());
+                            ui.set_currency_display(energy::currency_label(&currency).into());
+                            // This change only relabeled the prices. Preserve the open date/amount edit.
+                            let mut editing = ui.get_editing_tariff();
+                            editing.currency = currency.as_str().into();
+                            ui.set_editing_tariff(editing);
+                            let mut removing = ui.get_removing_tariff();
+                            removing.currency = currency.into();
+                            ui.set_removing_tariff(removing);
+                            ui.set_price_busy(false);
+                            ui.set_notice("Currency updated for all prices and costs.".into());
+                        }
+                        ActionResult::PriceSaved => {
+                            ui.set_price_busy(false);
+                            ui.set_editor_visible(false);
+                            ui.set_price_error("".into());
+                            ui.set_editing_tariff(TariffRow::default());
+                            ui.set_removing_tariff(TariffRow::default());
+                            ui.set_notice("Price saved.".into());
+                        }
+                        ActionResult::PriceRemoved => {
+                            ui.set_price_busy(false);
+                            ui.set_editor_visible(false);
+                            ui.set_price_error("".into());
+                            ui.set_editing_tariff(TariffRow::default());
+                            ui.set_removing_tariff(TariffRow::default());
+                            ui.set_notice("Price removed.".into());
+                        }
+                        ActionResult::Incidents(reply) => {
+                            let zone = ui.get_timezone().parse::<Tz>().unwrap_or(chrono_tz::UTC);
+                            ui.set_incidents(incident_rows(&reply, zone));
+                        }
+                        ActionResult::Evidence(reply) => {
+                            let rows = &reply.samples;
+                            let zone = ui.get_timezone().parse::<Tz>().unwrap_or(chrono_tz::UTC);
+                            ui.set_incident_detail(
+                                format!(
+                                    "{} retained readings. First: {}. Last: {}. Export full evidence with railwatch evidence <incident-id> --json.",
+                                    rows.len(),
+                                    rows.first()
+                                        .map(|r| format_timestamp(r.captured_at_ms, zone))
+                                        .unwrap_or_default(),
+                                    rows.last()
+                                        .map(|r| format_timestamp(r.captured_at_ms, zone))
+                                        .unwrap_or_default(),
+                                )
+                                .into(),
+                            );
+                        }
+                        ActionResult::Exported(path) => {
+                            ui.set_notice(format!("Exported {}", path.display()).into());
+                        }
+                    },
+                    Err(e) => {
+                        if cooling_action {
+                            if cooling_mutation {
+                                cooling::command_failed(
+                                    ui,
+                                    cooling,
+                                    format!("{e:#}"),
+                                    refreshed_cooling,
+                                );
+                            } else {
+                                cooling::failed(ui, cooling, format!("{e:#}"));
+                            }
+                        } else if price_action {
+                            ui.set_price_busy(false);
+                            ui.set_price_error(format!("{e:#}").into());
+                        } else if energy_action {
+                            ui.set_range_error(format!("{e:#}").into());
+                        } else {
+                            ui.set_notice(format!("{e:#}").into());
+                        }
+                    }
+                });
             }
         }
     });
     let outcome = ui.run();
     running.store(false, Ordering::Relaxed);
-    drop(timer);
+    *updates_rx.lock().unwrap() = None;
     worker
         .join()
         .map_err(|_| anyhow::anyhow!("connection worker panicked"))?;
     outcome?;
     Ok(())
 }
+
 fn screenshot(path: PathBuf, runtime: PathBuf, page: i32, zone: &str) -> Result<()> {
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use std::{cell::RefCell, io::Write, rc::Rc};
@@ -560,74 +857,61 @@ fn screenshot(path: PathBuf, runtime: PathBuf, page: i32, zone: &str) -> Result<
     }
     slint::platform::set_platform(Box::new(Platform))?;
     let ui = App::new()?;
+    let cooling_state = cooling::new_state();
     ui.set_page(page);
-    let v = call(&runtime.join("monitor.sock"), "Snapshot", json!({}))?;
     let socket = runtime.join("monitor.sock");
-    let id = v["snapshot"]["device"]["id"]
-        .as_str()
+    let mut monitor = Connection::new(socket);
+    let reply: SnapshotReply = monitor.call_typed("Snapshot", json!({}))?;
+    if page == 3 {
+        let result = call_typed::<CoolingReply>(
+            &runtime.join("control.sock"),
+            "CoolingConfiguration",
+            json!({}),
+        )
+        .and_then(|value| {
+            cooling::receive(
+                &ui,
+                &cooling_state,
+                value.configuration,
+                cooling::Update::Refresh,
+            )
+        });
+        if let Err(e) = result {
+            cooling::failed(&ui, &cooling_state, format!("{e:#}"));
+        }
+    }
+    let id = reply
+        .snapshot
+        .device
+        .as_ref()
+        .map(|d| d.id.clone())
+        .or_else(|| resolve_recorded_device(&mut monitor))
         .context("no device")?;
     let now = chrono::Utc::now();
     let timezone = railwatch_core::calendar::timezone(Some(zone))?;
     let (start, _) = railwatch_core::calendar::today(now, timezone)?;
-    ui.set_timezone(zone.into());
+    energy::initialize(&ui, timezone)?;
     let end = now.timestamp_millis() / 60000 * 60000 + 60000;
-    let samples = call(
-        &socket,
+    let samples: SamplesReply = monitor.call_typed(
         "Samples",
         json!({"device_id":id,"from_ms":now.timestamp_millis()-180000,"to_ms":now.timestamp_millis()+1,"limit":180}),
     )?;
-    let graph = samples["samples"]
-        .as_array()
-        .context("invalid samples")?
+    let graph = samples
+        .samples
         .iter()
-        .map(|s| s["power_uw"].as_f64().unwrap_or(0.) as f32 / 1e6)
+        .map(|s| s.power_uw as f32 / 1e6)
         .collect::<Vec<_>>();
-    update_ui(&ui, &v, &graph);
-    let energy = call(
-        &socket,
+    update_ui(&ui, &cooling_state, &reply, &graph);
+    let today: EnergyReply = monitor.call_typed(
         "Energy",
         json!({"device_id":id,"from_ms":start,"to_ms":end,"period":"day","timezone":zone}),
     )?;
-    ui.set_from(
-        chrono::DateTime::from_timestamp_millis(start)
-            .unwrap()
-            .to_rfc3339()
-            .into(),
-    );
-    ui.set_to(
-        chrono::DateTime::from_timestamp_millis(end)
-            .unwrap()
-            .to_rfc3339()
-            .into(),
-    );
-    ui.set_tariff_effective(ui.get_from());
-    ui.set_energy_rows(strings(energy_rows(&energy)));
-    if let Some(r) = energy["buckets"].as_array().and_then(|r| r.last()) {
-        ui.set_energy(
-            format!(
-                "{:.5} kWh estimated wall",
-                r["estimated_input_kwh"].as_f64().unwrap_or(0.)
-            )
-            .into(),
-        );
-        ui.set_cost(
-            format!(
-                "{} {}",
-                r["currency"].as_str().unwrap_or(""),
-                r["cost"].as_str().unwrap_or("Add a price per kWh")
-            )
-            .into(),
-        );
-        ui.set_coverage(
-            format!(
-                "{:.1} minutes observed",
-                r["output_observed_ms"].as_f64().unwrap_or(0.) / 60000.
-            )
-            .into(),
-        );
-    }
-    let incidents = call(&socket, "Incidents", json!({"limit":50}))?;
-    ui.set_incidents(incident_rows(&incidents));
+    ui.set_energy_rows(energy::rows(&today));
+    let tariffs: TariffsReply = monitor.call_typed("Tariffs", json!({}))?;
+    energy::apply_tariffs(&ui, &tariffs)?;
+    energy::apply_today(&ui, &today, None);
+    let incidents: IncidentsReply = monitor.call_typed("Incidents", json!({"limit":50}))?;
+    ui.set_incidents(incident_rows(&incidents, timezone));
     ui.show()?;
     let mut pixels = vec![slint::Rgb8Pixel::default(); 1220 * 850];
     WINDOW.with(|s| {
@@ -650,9 +934,11 @@ fn screenshot(path: PathBuf, runtime: PathBuf, page: i32, zone: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use railwatch_core::model::{DeviceInfo, EnergySummary, Snapshot};
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use slint::platform::{PointerEventButton, WindowEvent};
     use std::rc::Rc;
+
     struct TestPlatform(Rc<MinimalSoftwareWindow>);
     impl slint::platform::Platform for TestPlatform {
         fn create_window_adapter(
@@ -662,13 +948,342 @@ mod tests {
             Ok(self.0.clone())
         }
     }
+
+    fn snapshot_reply(device_id: &str, session_id: &str, stale: bool) -> SnapshotReply {
+        let mut telemetry = railwatch_hardware::simulated_sample(1, false);
+        telemetry.device_id = device_id.into();
+        telemetry.session_id = session_id.into();
+        SnapshotReply {
+            snapshot: Snapshot {
+                device: Some(DeviceInfo {
+                    id: device_id.into(),
+                    model: "Test PSU".into(),
+                    pid: 0x808c,
+                    serial: None,
+                    revision: None,
+                    path: "test".into(),
+                    backend: "test".into(),
+                    simulated: true,
+                    capabilities: vec![],
+                }),
+                telemetry: Some(telemetry),
+                connected: !stale,
+                ..Default::default()
+            },
+            age_ms: Some(0),
+            stale,
+        }
+    }
+
+    #[test]
+    fn cooling_drafts_review_readback_and_reconnect() {
+        use railwatch_core::cooling::{CoolingConfiguration, CoolingMode, FanSettings};
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(TestPlatform(window))).unwrap();
+        let ui = App::new().unwrap();
+        let state = cooling::new_state();
+        ui.set_stale(false);
+        let (tx, rx) = mpsc::sync_channel(16);
+        bind_actions(&ui, state.clone(), tx);
+        ui.invoke_read_cooling();
+        assert!(matches!(rx.try_recv().unwrap(), Action::ReadCooling));
+        let config = CoolingConfiguration {
+            device_id: "test".into(),
+            session_id: "attachment".into(),
+            settings: FanSettings {
+                mode_raw: 1,
+                reserved: 17,
+                duty_percent: 40,
+                zero_fan: true,
+            },
+            mode: Some(CoolingMode::Firmware),
+            writable: true,
+            reason: "Simulated device".into(),
+            safeguard: None,
+        };
+        cooling::receive(&ui, &state, config.clone(), cooling::Update::Refresh).unwrap();
+        // Switching to 0% custom duty warns explicitly during review.
+        ui.set_cooling_mode(1);
+        ui.set_cooling_duty(0);
+        ui.invoke_review_cooling();
+        assert!(ui.get_cooling_review());
+        assert!(
+            slint::Model::iter(&ui.get_cooling_changes())
+                .any(|line| line.contains("0% custom duty"))
+        );
+        ui.set_cooling_duty(55);
+        ui.set_cooling_zero(false);
+        slint::platform::update_timers_and_animations();
+        assert!(!ui.get_cooling_review());
+        assert!(ui.get_cooling_dirty());
+        ui.invoke_apply_cooling();
+        assert!(rx.try_recv().is_err());
+        ui.invoke_review_cooling();
+        assert!(ui.get_cooling_review());
+        ui.invoke_apply_cooling();
+        let Action::ApplyCooling(change) = rx.try_recv().unwrap() else {
+            panic!("wrong action")
+        };
+        assert_eq!(change.expected, config.settings);
+        assert_eq!(change.duty_percent, 55);
+        ui.invoke_apply_cooling();
+        assert!(rx.try_recv().is_err());
+        let mut updated = config.clone();
+        updated.mode = Some(CoolingMode::Custom);
+        updated.settings.mode_raw = 3;
+        updated.settings.duty_percent = 55;
+        updated.settings.zero_fan = false;
+        cooling::receive(&ui, &state, updated.clone(), cooling::Update::FanApplied).unwrap();
+        assert!(!ui.get_cooling_dirty());
+        assert!(!ui.get_cooling_busy());
+        ui.set_cooling_duty(60);
+        cooling::receive(&ui, &state, updated.clone(), cooling::Update::Refresh).unwrap();
+        assert_eq!(ui.get_cooling_duty(), 60);
+        ui.invoke_revert_cooling();
+        assert_eq!(ui.get_cooling_duty(), 55);
+        cooling::check_attachment(
+            &ui,
+            &state,
+            &snapshot_reply("test", "another-attachment", false),
+        );
+        assert!(!ui.get_cooling_loaded());
+        updated.safeguard = railwatch_hardware::cooling::SimulatedCooling::default()
+            .configuration("test", "attachment")
+            .safeguard;
+        cooling::receive(&ui, &state, updated.clone(), cooling::Update::Refresh).unwrap();
+        ui.set_safeguard_warning(120);
+        slint::platform::update_timers_and_animations();
+        ui.invoke_review_device(0);
+        assert!(ui.get_device_review());
+        assert!(!ui.get_cooling_review());
+        ui.invoke_apply_device();
+        let Action::ApplyDevice(request) = rx.try_recv().unwrap() else {
+            panic!("wrong device action")
+        };
+        let DeviceAction::Safeguard { expected, settings } = request.action else {
+            panic!("wrong protection action")
+        };
+        assert_eq!(expected, [1, 192, 224, 88, 224, 20, 20, 180]);
+        assert_eq!(settings.imbalance_ma, 5500);
+        assert_eq!(settings.warning_time, 120);
+        ui.invoke_apply_device();
+        assert!(rx.try_recv().is_err());
+        let safeguard = updated.safeguard.as_mut().unwrap();
+        safeguard.settings.warning_time = 120;
+        safeguard.raw[7] = 120;
+        cooling::receive(
+            &ui,
+            &state,
+            updated.clone(),
+            cooling::Update::SafeguardApplied,
+        )
+        .unwrap();
+        ui.invoke_review_device(1);
+        ui.invoke_apply_device();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Action::ApplyDevice(ApplyDevice {
+                action: DeviceAction::Buzzer,
+                ..
+            })
+        ));
+        cooling::receive(
+            &ui,
+            &state,
+            updated.clone(),
+            cooling::Update::ActionAcknowledged,
+        )
+        .unwrap();
+        ui.invoke_review_device(2);
+        ui.invoke_apply_device();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Action::ApplyDevice(ApplyDevice {
+                action: DeviceAction::Save { .. },
+                ..
+            })
+        ));
+        let mut readonly = updated;
+        readonly.writable = false;
+        readonly.mode = None;
+        cooling::receive(&ui, &state, readonly, cooling::Update::Refresh).unwrap();
+        ui.set_cooling_zero(true);
+        ui.invoke_review_cooling();
+        assert!(!ui.get_cooling_review());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn failed_device_action_keeps_fresh_controls_available() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(TestPlatform(window))).unwrap();
+        let ui = App::new().unwrap();
+        let state = cooling::new_state();
+        ui.set_stale(false);
+        let config = railwatch_hardware::cooling::SimulatedCooling::default()
+            .configuration("test", "attachment");
+        cooling::receive(&ui, &state, config.clone(), cooling::Update::Refresh).unwrap();
+        ui.set_cooling_mode(1);
+        ui.set_cooling_duty(55);
+        ui.set_cooling_busy(true);
+        cooling::command_failed(
+            &ui,
+            &state,
+            "The PSU did not accept the buzzer command.".into(),
+            Some(config),
+        );
+        assert!(
+            ui.get_cooling_loaded(),
+            "A failed buzzer action must not lock freshly read controls"
+        );
+        assert!(!ui.get_cooling_busy());
+        assert!(ui.get_cooling_writable());
+        assert_eq!(ui.get_cooling_duty(), 55);
+        assert!(ui.get_cooling_error().contains("buzzer"));
+        cooling::command_failed(&ui, &state, "Connection lost".into(), None);
+        assert!(!ui.get_cooling_loaded());
+    }
+
+    #[test]
+    fn safeguard_review_rejects_invalid_values_before_dispatch() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(TestPlatform(window))).unwrap();
+        let ui = App::new().unwrap();
+        let state = cooling::new_state();
+        ui.set_stale(false);
+        let (tx, rx) = mpsc::sync_channel(16);
+        bind_actions(&ui, state.clone(), tx);
+        let config = railwatch_hardware::cooling::SimulatedCooling::default()
+            .configuration("test", "attachment");
+        let locale = localization::current();
+        cooling::receive(&ui, &state, config, cooling::Update::Refresh).unwrap();
+        for value in [9.0, 15.0, 13.001] {
+            ui.set_safeguard_current(locale.number(value, 3).into());
+            slint::platform::update_timers_and_animations();
+            ui.invoke_review_device(0);
+            assert!(
+                !ui.get_device_review(),
+                "Invalid {value} A must not reach confirmation"
+            );
+            assert!(!ui.get_cooling_error().is_empty());
+            ui.invoke_apply_device();
+            assert!(rx.try_recv().is_err());
+        }
+        // Non-numeric input must report a current error, never a price error.
+        ui.set_safeguard_current("abc".into());
+        ui.invoke_review_device(0);
+        assert!(!ui.get_device_review());
+        assert!(ui.get_cooling_error().contains("Current"));
+        assert!(!ui.get_cooling_error().contains("price"));
+
+        ui.invoke_revert_safeguard();
+        ui.set_safeguard_imbalance(locale.number(8.125, 3).into());
+        ui.invoke_review_device(0);
+        assert!(!ui.get_device_review());
+        ui.invoke_revert_safeguard();
+        ui.set_safeguard_warning(29);
+        ui.invoke_review_device(0);
+        assert!(!ui.get_device_review());
+    }
+
+    #[test]
+    fn safeguard_draft_survives_refresh_and_cannot_be_saved_unapplied() {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(TestPlatform(window))).unwrap();
+        let ui = App::new().unwrap();
+        let state = cooling::new_state();
+        ui.set_stale(false);
+        let (tx, rx) = mpsc::sync_channel(16);
+        bind_actions(&ui, state.clone(), tx);
+        let config = railwatch_hardware::cooling::SimulatedCooling::default()
+            .configuration("test", "attachment");
+        cooling::receive(&ui, &state, config.clone(), cooling::Update::Refresh).unwrap();
+        let draft = localization::current().number(13., 3);
+        ui.set_safeguard_current(draft.clone().into());
+        slint::platform::update_timers_and_animations();
+        ui.invoke_review_device(2);
+        assert!(
+            !ui.get_device_review(),
+            "Save must not ignore unapplied protection edits"
+        );
+        ui.invoke_apply_device();
+        assert!(rx.try_recv().is_err());
+        cooling::command_failed(&ui, &state, "Save failed".into(), Some(config.clone()));
+        assert_eq!(ui.get_safeguard_current().as_str(), draft);
+        cooling::receive(&ui, &state, config.clone(), cooling::Update::FanApplied).unwrap();
+        assert_eq!(ui.get_safeguard_current().as_str(), draft);
+        cooling::receive(
+            &ui,
+            &state,
+            config.clone(),
+            cooling::Update::ActionAcknowledged,
+        )
+        .unwrap();
+        assert_eq!(ui.get_safeguard_current().as_str(), draft);
+        cooling::command_failed(&ui, &state, "Disconnected".into(), None);
+        cooling::receive(&ui, &state, config.clone(), cooling::Update::Refresh).unwrap();
+        assert_eq!(ui.get_safeguard_current().as_str(), draft);
+        // Temporary safeguard read failure or stale tick on the same attachment must preserve draft.
+        let mut degraded = config.clone();
+        degraded.safeguard = None;
+        cooling::receive(&ui, &state, degraded, cooling::Update::Refresh).unwrap();
+        assert!(!ui.get_safeguard_loaded());
+        cooling::receive(&ui, &state, config.clone(), cooling::Update::Refresh).unwrap();
+        assert!(ui.get_safeguard_loaded());
+        assert_eq!(ui.get_safeguard_current().as_str(), draft);
+        cooling::check_attachment(&ui, &state, &snapshot_reply("test", "attachment", true));
+        assert!(ui.get_cooling_loaded());
+        cooling::receive(&ui, &state, config.clone(), cooling::Update::Refresh).unwrap();
+        assert_eq!(ui.get_safeguard_current().as_str(), draft);
+        ui.invoke_revert_safeguard();
+        assert!(!ui.get_safeguard_dirty());
+        ui.set_safeguard_current(draft.clone().into());
+        slint::platform::update_timers_and_animations();
+        ui.invoke_review_device(0);
+        ui.invoke_apply_device();
+        let Action::ApplyDevice(request) = rx.try_recv().unwrap() else {
+            panic!("wrong action")
+        };
+        let DeviceAction::Safeguard { expected, settings } = request.action else {
+            panic!("wrong device action")
+        };
+        assert_eq!(settings.overcurrent_ma, 13_000);
+        assert_eq!(expected, [1, 192, 224, 88, 224, 20, 20, 180]);
+        let mut applied = config.clone();
+        let protection = applied.safeguard.as_mut().unwrap();
+        protection.settings = settings;
+        protection.raw[1] = 208;
+        cooling::receive(&ui, &state, applied, cooling::Update::SafeguardApplied).unwrap();
+        assert!(!ui.get_safeguard_dirty());
+        ui.invoke_review_device(2);
+        ui.invoke_apply_device();
+        let Action::ApplyDevice(save) = rx.try_recv().unwrap() else {
+            panic!("wrong action")
+        };
+        assert!(matches!(
+            save.action,
+            DeviceAction::Save {
+                expected_safeguard: [1, 208, 224, 88, 224, 20, 20, 180],
+                ..
+            }
+        ));
+        let mut reconnected = config;
+        reconnected.session_id = "new-attachment".into();
+        cooling::receive(&ui, &state, reconnected, cooling::Update::Refresh).unwrap();
+        assert_eq!(
+            ui.get_safeguard_current(),
+            ui.get_safeguard_original_current()
+        );
+    }
+
     #[test]
     fn rendered_navigation_and_forms_dispatch_real_actions() {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(TestPlatform(window.clone()))).unwrap();
         let app = App::new().unwrap();
+        let state = cooling::new_state();
         let (tx, rx) = mpsc::sync_channel(16);
-        bind_actions(&app, tx);
+        bind_actions(&app, state.clone(), tx);
         app.show().unwrap();
         window.set_size(slint::PhysicalSize::new(1220, 850));
         let mut pixels = vec![slint::Rgb8Pixel::default(); 1220 * 850];
@@ -689,46 +1304,208 @@ mod tests {
             1,
             "the rendered energy navigation button must open its page"
         );
+        let prev_range = energy::initialize(&app, "America/Sao_Paulo".parse().unwrap()).unwrap();
+        let next_range = (
+            "2026-09-02 00:00".to_string(),
+            "2026-09-03 00:00".to_string(),
+        );
+        energy::sync_default_range(&app, &prev_range, &next_range);
+        assert_eq!(app.get_from().as_str(), next_range.0);
+        assert_eq!(app.get_to().as_str(), next_range.1);
+        // Manual edits to From/Until must not be overwritten on midnight rollover.
+        app.set_from("manual-edit".into());
+        energy::sync_default_range(
+            &app,
+            &next_range,
+            &("2026-09-03 00:00".into(), "2026-09-04 00:00".into()),
+        );
+        assert_eq!(app.get_from().as_str(), "manual-edit");
+        // Stale repeat of the same sample must insert a graph gap before the next session.
+        let mut graph = vec![];
+        let mut last_seq = None;
+        let mut last_session = None;
+        let mut last_stale = false;
+        push_graph_point(
+            &mut graph,
+            &mut last_seq,
+            &mut last_session,
+            &mut last_stale,
+            &snapshot_reply("demo", "s1", false),
+        );
+        push_graph_point(
+            &mut graph,
+            &mut last_seq,
+            &mut last_session,
+            &mut last_stale,
+            &snapshot_reply("demo", "s1", true),
+        );
+        push_graph_point(
+            &mut graph,
+            &mut last_seq,
+            &mut last_session,
+            &mut last_stale,
+            &snapshot_reply("demo", "s2", false),
+        );
+        assert_eq!(graph.len(), 3);
+        assert!(graph[0] > 0. && graph[1] < 0. && graph[2] > 0.);
+        let l = energy::locale();
         app.invoke_query_energy(
-            "2026-09-01T00:00:00-03:00".into(),
-            "2026-10-01T00:00:00-03:00".into(),
+            format!(
+                "{} 00:00",
+                l.date(chrono::NaiveDate::from_ymd_opt(2026, 9, 1).unwrap())
+            )
+            .into(),
+            format!(
+                "{} 00:00",
+                l.date(chrono::NaiveDate::from_ymd_opt(2026, 10, 1).unwrap())
+            )
+            .into(),
             "America/Sao_Paulo".into(),
             3,
         );
         match rx.try_recv().unwrap() {
             Action::Energy(from, to, zone, period) => {
-                assert!(date(&from).unwrap() < date(&to).unwrap());
+                assert!(from < to);
                 assert_eq!(zone, "America/Sao_Paulo");
                 assert_eq!(period, 3);
             }
             _ => panic!("wrong action"),
         }
-        app.invoke_save_tariff(
-            "1.234567".into(),
-            "BRL".into(),
-            "2026-09-01T00:00:00-03:00".into(),
+        app.set_tariff_price(l.price_input(1_234_567).into());
+        app.invoke_choose_currency("BRL · Brazilian Real".into());
+        assert!(
+            matches!(rx.try_recv().unwrap(), Action::Currency {currency, expected: None} if currency == "BRL")
         );
+        app.set_price_busy(false);
+        energy::apply_tariffs(
+            &app,
+            &TariffsReply {
+                currency: Some("BRL".into()),
+                tariffs: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(app.get_billing_currency(), "BRL");
+        app.set_tariff_effective(
+            l.date(chrono::NaiveDate::from_ymd_opt(2026, 9, 1).unwrap())
+                .into(),
+        );
+        app.invoke_save_tariff();
         match rx.try_recv().unwrap() {
-            Action::Tariff(price, currency, effective) => {
-                assert_eq!(parse_price(&price).unwrap(), 1234567);
-                assert_eq!(currency, "BRL");
-                assert!(date(&effective).is_ok());
+            Action::Tariff {
+                date,
+                rate,
+                timezone,
+                original,
+            } => {
+                assert_eq!(rate, 1_234_567);
+                assert_eq!(date.to_string(), "2026-09-01");
+                assert_eq!(timezone, "America/Sao_Paulo");
+                assert!(original.is_none());
             }
             _ => panic!("wrong action"),
         }
+        app.set_price_busy(false);
+        let tariff = Tariff {
+            effective_at_ms: chrono::DateTime::parse_from_rfc3339("2026-09-01T00:00:00-03:00")
+                .unwrap()
+                .timestamp_millis(),
+            microcurrency_per_kwh: 1_234_567,
+            currency: "BRL".into(),
+        };
+        energy::apply_tariffs(
+            &app,
+            &TariffsReply {
+                currency: None,
+                tariffs: vec![tariff.clone()],
+            },
+        )
+        .unwrap();
+        app.invoke_add_price();
+        app.set_tariff_effective(
+            l.date(chrono::NaiveDate::from_ymd_opt(2026, 9, 1).unwrap())
+                .into(),
+        );
+        app.invoke_save_tariff();
+        assert!(rx.try_recv().is_err());
+        assert!(app.get_price_error().contains("already starts"));
+        app.invoke_edit_price(0);
+        app.invoke_prepare_calendar(2);
+        app.set_calendar_day(2);
+        app.set_calendar_hour(23);
+        assert!(app.invoke_accept_calendar());
+        assert_eq!(
+            app.get_tariff_effective(),
+            l.date(chrono::NaiveDate::from_ymd_opt(2026, 9, 2).unwrap())
+        );
+        app.invoke_save_tariff();
+        assert!(
+            matches!(rx.try_recv().unwrap(), Action::Tariff { date, original: Some(old), .. }
+            if date.to_string() == "2026-09-02" && old == tariff)
+        );
+        app.set_price_busy(false);
+        app.invoke_request_remove_price(0);
+        app.invoke_remove_price();
+        assert!(matches!(rx.try_recv().unwrap(), Action::RemoveTariff(old) if old == tariff));
+        app.set_price_busy(false);
+        assert!(slint::Model::row_count(&app.invoke_search_zones("".into())) > 500);
+        assert!(slint::Model::row_count(&app.invoke_search_currencies("".into())) > 150);
         app.invoke_acknowledge("retained-incident".into());
         assert!(
             matches!(rx.try_recv().unwrap(),Action::Acknowledge(id) if id=="retained-incident")
         );
-        let t = railwatch_hardware::simulated_sample(2, true);
-        update_ui(
-            &app,
-            &json!({"stale":true,"age_ms":5000,"snapshot":{"device":{"model":"Test PSU"},"telemetry":t,"active_incidents":[],"storage_error":"disk full"}}),
-            &[200., -1., 250.],
-        );
+        // Verify Overview today summary formats cleanly and resets on empty buckets (midnight).
+        let unpriced = EnergyReply {
+            from_ms: 0,
+            to_ms: 60_000,
+            timezone: "UTC".into(),
+            basis: "test".into(),
+            buckets: vec![EnergySummary {
+                period: "2026-09-01".into(),
+                output_kwh: 0.1,
+                estimated_input_kwh: 0.1234,
+                output_observed_ms: 60_000,
+                input_observed_ms: 60_000,
+                priced_observed_ms: 0,
+                cost: None,
+                currency: None,
+                incomplete_pricing: true,
+            }],
+        };
+        energy::apply_today(&app, &unpriced, Some(120_000.));
+        assert_eq!(app.get_cost(), "Add a price per kWh");
+        let empty = EnergyReply {
+            buckets: vec![],
+            ..unpriced
+        };
+        energy::apply_today(&app, &empty, Some(60_000.));
+        assert_eq!(app.get_energy(), "No recorded energy");
+        assert_eq!(app.get_coverage(), "");
+
+        let mut t = railwatch_hardware::simulated_sample(2, true);
+        t.rails = vec![railwatch_core::model::Rail {
+            label: "12V".into(),
+            voltage_mv: 12_093,
+            current_ma: 12_500,
+        }];
+        let mut reply = snapshot_reply("demo-ai1600ts", "s", true);
+        reply.snapshot.telemetry = Some(t);
+        reply.snapshot.storage_error = Some("disk full".into());
+        reply.snapshot.last_persisted_at_ms = Some(1_756_684_800_000);
+        reply.age_ms = Some(5000);
+        update_ui(&app, &state, &reply, &[200., -1., 250.]);
         assert!(app.get_stale());
         assert!(app.get_problem().contains("disk full"));
+        assert!(slint::Model::iter(&app.get_device_rows()).any(|row| {
+            row.starts_with("Last history commit:")
+                && row.matches(':').count() >= 3
+                && !row.contains("1756684800000")
+        }));
         assert_eq!(app.get_watts(), "252.0 W");
+        let rail = slint::Model::row_data(&app.get_rails(), 0).unwrap();
+        assert_eq!(rail.volts, "12.093");
+        assert_eq!(rail.amps, "12.500");
+        assert_eq!(rail.watts, "151.16");
         for _ in 0..17 {
             app.invoke_acknowledge("queued".into());
         }
@@ -741,14 +1518,17 @@ mod tests {
     #[test]
     fn stalled_ui_backpressures_worker_and_close_releases_it() {
         let (tx, rx) = mpsc::sync_channel(8);
-        let updates = UiUpdates(tx);
+        let updates = UiUpdates {
+            tx,
+            wake: Arc::new(|| {}),
+        };
         let (done_tx, done_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             for _ in 0..8 {
-                updates.deliver(|_| {}).unwrap();
+                updates.deliver(|_, _| {}).unwrap();
             }
             done_tx.send(()).unwrap();
-            assert!(updates.deliver(|_| {}).is_err());
+            assert!(updates.deliver(|_, _| {}).is_err());
         });
         done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!worker.is_finished());

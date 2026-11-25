@@ -3822,6 +3822,7 @@ name = "railwatch-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "railwatch-core",
  "serde",
  "serde_json",
 ]
@@ -3844,7 +3845,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "chrono-tz",
  "clap",
+ "libc",
  "railwatch-client",
  "railwatch-core",
  "railwatch-hardware",

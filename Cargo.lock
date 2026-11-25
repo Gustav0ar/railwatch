@@ -577,6 +577,7 @@ name = "railwatch-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "railwatch-core",
  "serde",
  "serde_json",
 ]

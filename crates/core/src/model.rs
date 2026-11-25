@@ -1,3 +1,4 @@
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -82,4 +83,104 @@ pub struct DeviceInfo {
     pub backend: String,
     pub simulated: bool,
     pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    pub imbalance_enabled: bool,
+    pub minimum_connector_ma: i64,
+    pub deviation_percent: u32,
+    pub clear_deviation_percent: u32,
+    pub minimum_spread_ma: i64,
+    pub trigger_ms: u64,
+    pub recovery_ms: u64,
+}
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            imbalance_enabled: true,
+            minimum_connector_ma: 6000,
+            deviation_percent: 40,
+            clear_deviation_percent: 20,
+            minimum_spread_ma: 500,
+            trigger_ms: 3000,
+            recovery_ms: 5000,
+        }
+    }
+}
+impl Policy {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1000..=100_000).contains(&self.minimum_connector_ma),
+            "minimum connector load must be 1000..100000 mA"
+        );
+        ensure!(
+            (1..=500).contains(&self.deviation_percent)
+                && self.clear_deviation_percent < self.deviation_percent,
+            "invalid deviation hysteresis"
+        );
+        ensure!(
+            (1..=20_000).contains(&self.minimum_spread_ma),
+            "invalid spread threshold"
+        );
+        ensure!(
+            (500..=60_000).contains(&self.trigger_ms) && (500..=60_000).contains(&self.recovery_ms),
+            "durations must be 500..60000 ms"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Incident {
+    pub id: String,
+    pub device_id: String,
+    pub kind: String,
+    pub source: String,
+    pub severity: String,
+    pub message: String,
+    pub started_at_ms: i64,
+    pub recovered_at_ms: Option<i64>,
+    pub acknowledged_at_ms: Option<i64>,
+    pub policy: Option<Policy>,
+    pub trigger_sample: Telemetry,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Snapshot {
+    pub device: Option<DeviceInfo>,
+    pub telemetry: Option<Telemetry>,
+    pub connected: bool,
+    pub last_error: Option<String>,
+    pub storage_error: Option<String>,
+    pub dropped_samples: u64,
+    pub dropped_incident_updates: u64,
+    pub dropped_evidence_samples: u64,
+    pub truncated_evidence_windows: u64,
+    pub active_incidents: Vec<Incident>,
+    pub policy_revision: u64,
+    pub policy: Policy,
+    pub last_persisted_at_ms: Option<i64>,
+    pub started_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecordedDevice {
+    pub id: String,
+    pub first_recorded_ms: i64,
+    pub last_recorded_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnergySummary {
+    pub period: String,
+    pub output_kwh: f64,
+    pub estimated_input_kwh: f64,
+    pub output_observed_ms: i64,
+    pub input_observed_ms: i64,
+    pub priced_observed_ms: i64,
+    pub cost: Option<String>,
+    pub currency: Option<String>,
+    pub incomplete_pricing: bool,
 }

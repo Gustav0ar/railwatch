@@ -62,6 +62,25 @@ struct Rate {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DailyRate {
+    date: chrono::NaiveDate,
+    timezone: String,
+    microcurrency_per_kwh: i64,
+    original: Option<Tariff>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveRate {
+    original: Tariff,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CurrencyUpdate {
+    currency: String,
+    expected: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PolicyUpdate {
     expected_revision: u64,
     policy: Policy,
@@ -147,7 +166,11 @@ impl Service {
             }
             "Tariffs" => {
                 let _: Empty = params(p)?;
-                Ok(json!({"tariffs":History::reader(&self.database)?.tariffs()?}))
+                let history = History::reader(&self.database)?;
+                let tx = history.connection.unchecked_transaction()?;
+                let value = json!({"tariffs":history.tariffs()?, "currency":history.currency()?});
+                tx.commit()?;
+                Ok(value)
             }
             "Policy" => {
                 let _: Empty = params(p)?;
@@ -157,12 +180,12 @@ impl Service {
             "Acknowledge" => {
                 ensure!(admin, "control socket required");
                 let q: Id = params(p)?;
-                History::open(&self.database)?
+                let at = History::writer(&self.database)?
                     .acknowledge(&q.id, chrono::Utc::now().timestamp_millis())?;
                 let mut shared = self.shared.lock().unwrap();
                 for i in &mut shared.active_incidents {
                     if i.id == q.id {
-                        i.acknowledged_at_ms = Some(chrono::Utc::now().timestamp_millis());
+                        i.acknowledged_at_ms = Some(at);
                     }
                 }
                 Ok(json!({"acknowledged":q.id}))
@@ -170,18 +193,76 @@ impl Service {
             "SetTariff" => {
                 ensure!(admin, "control socket required");
                 let q: Rate = params(p)?;
-                History::open(&self.database)?.set_tariff(&q.tariff, q.replace)?;
+                History::writer(&self.database)?.set_tariff(&q.tariff, q.replace)?;
                 Ok(json!({"tariff":q.tariff}))
+            }
+            "SetCurrency" => {
+                ensure!(admin, "control socket required");
+                let q: CurrencyUpdate = params(p)?;
+                History::writer(&self.database)?
+                    .set_currency(&q.currency, q.expected.as_deref())?;
+                Ok(json!({"currency":q.currency}))
+            }
+            "SaveDailyTariff" => {
+                ensure!(admin, "control socket required");
+                let q: DailyRate = params(p)?;
+                let tariff = History::writer(&self.database)?.save_daily_tariff(
+                    q.date,
+                    q.timezone.parse()?,
+                    q.microcurrency_per_kwh,
+                    q.original.as_ref(),
+                )?;
+                Ok(json!({"tariff":tariff}))
+            }
+            "RemoveTariff" => {
+                ensure!(admin, "control socket required");
+                let q: RemoveRate = params(p)?;
+                History::writer(&self.database)?.remove_tariff(&q.original)?;
+                Ok(json!({"removed":q.original.effective_at_ms}))
             }
             "SetPolicy" => {
                 ensure!(admin, "control socket required");
                 let q: PolicyUpdate = params(p)?;
-                let mut s = self.shared.lock().unwrap();
                 let revision =
-                    History::open(&self.database)?.set_policy(q.expected_revision, &q.policy)?;
-                s.policy = q.policy;
-                s.policy_revision = revision;
+                    History::writer(&self.database)?.set_policy(q.expected_revision, &q.policy)?;
+                let mut s = self.shared.lock().unwrap();
+                if revision > s.policy_revision {
+                    s.policy = q.policy;
+                    s.policy_revision = revision;
+                }
                 Ok(json!({"revision":revision}))
+            }
+            "ApplyDevice" => {
+                ensure!(admin, "control socket required for device configuration");
+                let change = params::<railwatch_core::cooling::ApplyDevice>(p)?;
+                let (tx, rx) = mpsc::channel();
+                self.commands
+                    .try_send(DeviceCommand::Device {
+                        change,
+                        expires: std::time::Instant::now() + Duration::from_secs(3),
+                        reply: tx,
+                    })
+                    .context("device configuration queue busy")?;
+                rx.recv_timeout(Duration::from_secs(5)).context("Device request timed out; outcome may be unknown. Read settings before retrying.")?
+            }
+            "CoolingConfiguration" | "ApplyCooling" => {
+                ensure!(admin, "control socket required for device configuration");
+                let change = if method == "ApplyCooling" {
+                    Some(params::<railwatch_core::cooling::ApplyCooling>(p)?)
+                } else {
+                    let _: Empty = params(p)?;
+                    None
+                };
+                let (tx, rx) = mpsc::channel();
+                self.commands
+                    .try_send(DeviceCommand::Cooling {
+                        change,
+                        expires: std::time::Instant::now() + Duration::from_secs(3),
+                        reply: tx,
+                    })
+                    .context("device configuration queue busy")?;
+                rx.recv_timeout(Duration::from_secs(5))
+                    .context("Cooling request timed out; outcome may be unknown. Read settings before retrying.")?
             }
             "Inspect" => {
                 let _: Empty = params(p)?;
@@ -211,21 +292,36 @@ pub fn serve_client(mut stream: UnixStream, service: &Service, admin: bool) -> R
         let parsed = serde_json::from_slice::<Request>(&bytes);
         if let Ok(ref r) = parsed {
             if r.method == format!("{INTERFACE}.Watch") && r.more && !r.oneway {
-                let _: Empty = params(r.parameters.clone())?;
-                while !crate::runtime::STOP.load(std::sync::atomic::Ordering::Relaxed) {
-                    let state = service.dispatch(
-                        Request {
-                            method: format!("{INTERFACE}.Snapshot"),
-                            parameters: json!({}),
-                            more: false,
-                            oneway: false,
-                        },
-                        false,
-                    )?;
-                    send(&mut stream, &json!({"parameters":state,"continues":true}))?;
-                    std::thread::sleep(Duration::from_secs(1));
+                match params::<Empty>(r.parameters.clone()) {
+                    Ok(_) => {
+                        while !crate::runtime::STOP.load(std::sync::atomic::Ordering::Relaxed) {
+                            let state = service.dispatch(
+                                Request {
+                                    method: format!("{INTERFACE}.Snapshot"),
+                                    parameters: json!({}),
+                                    more: false,
+                                    oneway: false,
+                                },
+                                false,
+                            )?;
+                            send(&mut stream, &json!({"parameters":state,"continues":true}))?;
+                            let until = std::time::Instant::now() + Duration::from_secs(1);
+                            while std::time::Instant::now() < until
+                                && !crate::runtime::STOP.load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        send(
+                            &mut stream,
+                            &json!({"error":format!("{INTERFACE}.Failed"),"parameters":{"message":format!("{e:#}")}}),
+                        )?;
+                        continue;
+                    }
                 }
-                return Ok(());
             }
         }
         let response = match parsed

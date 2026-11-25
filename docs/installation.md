@@ -24,7 +24,7 @@ sudo systemctl enable --now railwatchd.service
 
 Log out and back in to pick up group membership. Reconnect the PSU's USB monitoring cable, or apply the udev rule to its specific device. Do not broadly trigger unrelated hardware during qualification.
 
-The monitor socket is group-readable. The separate control socket belongs to `railwatch-control`. Group membership authorizes local software mutations; it does not enable unsupported PSU writes. The runtime directory itself is not group-writable.
+The monitor socket is group-readable. The separate control socket belongs to `railwatch-control`. Control-group membership authorizes local software mutations and supported PSU controls, including fan/protection changes, buzzer switching and saving device settings. Unsupported models remain gated. The runtime directory itself is not group-writable.
 
 Install `libnotify` and PipeWire to enable the notifier, then:
 

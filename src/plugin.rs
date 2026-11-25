@@ -5,17 +5,34 @@ use chrono::Utc;
 use chrono_tz::Tz;
 use serde_json::{Value, json};
 use std::{
+    fmt,
     io::{BufReader, Write},
     os::unix::net::UnixStream,
     path::Path,
     time::{Duration, Instant},
 };
 
+/// Distinguishes a closed stdout pipe (Noctalia stopped the child) from a daemon socket BrokenPipe.
+#[derive(Debug)]
+struct OutputClosed;
+
+impl fmt::Display for OutputClosed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("output pipe closed")
+    }
+}
+
+impl std::error::Error for OutputClosed {}
+
 fn publish(output: &mut impl Write, event: Value) -> Result<()> {
-    serde_json::to_writer(&mut *output, &event)?;
-    output.write_all(b"\n")?;
-    output.flush()?;
-    Ok(())
+    let mut line = serde_json::to_vec(&event)?;
+    line.push(b'\n');
+    let io_result = output.write_all(&line).and_then(|()| output.flush());
+    match io_result {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Err(OutputClosed.into()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub fn stream(
@@ -32,14 +49,18 @@ pub fn stream(
         match result {
             Ok(()) => return Ok(()),
             Err(e) => {
-                // A closed stdout means Noctalia has stopped the child. Do not reconnect forever.
-                if e.chain().any(|e| {
-                    e.downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
-                }) {
+                // Only exit cleanly when stdout itself closed, not when the daemon socket broke.
+                if e.is::<OutputClosed>() {
                     return Ok(());
                 }
-                publish(output, json!({"kind":"offline","message":format!("{e:#}")}))?;
+                if let Err(pub_err) =
+                    publish(output, json!({"kind":"offline","message":format!("{e:#}")}))
+                {
+                    if pub_err.is::<OutputClosed>() {
+                        return Ok(());
+                    }
+                    return Err(pub_err);
+                }
                 if count.is_some() {
                     return Err(e);
                 }
@@ -106,5 +127,46 @@ fn connected(
         if count.is_some_and(|limit| *delivered >= limit) {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    struct BrokenPipeWriter;
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn closed_stdout_while_offline_exits_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.sock");
+        let mut writer = BrokenPipeWriter;
+        assert!(stream(&missing, "UTC", Some(1), &mut writer).is_ok());
+    }
+
+    #[test]
+    fn daemon_broken_pipe_is_not_treated_as_closed_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("closing.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let peer = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            drop(conn);
+        });
+        let mut out = Vec::new();
+        let err = stream(&sock, "UTC", Some(1), &mut out);
+        peer.join().unwrap();
+        assert!(err.is_err());
+        let line: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(line["kind"], "offline");
     }
 }

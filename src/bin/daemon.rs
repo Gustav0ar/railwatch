@@ -9,8 +9,9 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
+            ffi::OsStrExt,
             fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
-            net::{UnixListener, UnixStream},
+            net::{SocketAddr, UnixDatagram, UnixListener, UnixStream},
         },
     },
     path::{Path, PathBuf},
@@ -20,6 +21,8 @@ use std::{
     },
     time::Duration,
 };
+const MAX_READ_CLIENTS: usize = 32;
+const MAX_CONTROL_CLIENTS: usize = 8;
 #[derive(Parser)]
 #[command(version, about = "Railwatch telemetry and history daemon")]
 struct Args {
@@ -44,6 +47,27 @@ struct Args {
 }
 extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
+}
+/// Signal systemd (`Type=notify`) once sockets are bound and workers have started.
+fn notify_ready() {
+    let Some(target) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    let bytes = target.as_bytes();
+    if bytes.is_empty() {
+        return;
+    }
+    let Ok(socket) = UnixDatagram::unbound() else {
+        return;
+    };
+    if let Some(abstract_name) = bytes.strip_prefix(b"@") {
+        use std::os::linux::net::SocketAddrExt;
+        if let Ok(addr) = SocketAddr::from_abstract_name(abstract_name) {
+            let _ = socket.send_to_addr(b"READY=1", &addr);
+        }
+    } else {
+        let _ = socket.send_to(b"READY=1", Path::new(&target));
+    }
 }
 fn bind(path: &Path, mode: u32) -> Result<UnixListener> {
     if let Ok(m) = fs::symlink_metadata(path) {
@@ -124,54 +148,96 @@ fn main() -> Result<()> {
         database: a.database,
         commands: rt.commands,
     };
-    let clients = Arc::new(AtomicUsize::new(0));
+    let read_clients = Arc::new(AtomicUsize::new(0));
+    let control_clients = Arc::new(AtomicUsize::new(0));
     let started = std::time::Instant::now();
+    notify_ready();
     eprintln!(
         "railwatchd listening on {}{}",
         read_path.display(),
         if a.simulate { " (SIMULATED)" } else { "" }
     );
     while !STOP.load(Ordering::Relaxed) {
-        if a.run_for.is_some_and(|n| started.elapsed().as_secs() >= n) {
-            STOP.store(true, Ordering::Relaxed);
-            break;
+        let mut timeout_ms = 200;
+        if let Some(limit) = a.run_for {
+            let limit = Duration::from_secs(limit);
+            if started.elapsed() >= limit {
+                STOP.store(true, Ordering::Relaxed);
+                break;
+            }
+            let remaining = limit.saturating_sub(started.elapsed());
+            timeout_ms = remaining.as_millis().clamp(1, 200) as i32;
         }
-        for (listener, admin) in [(&read, false), (&control, true)] {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    if clients.load(Ordering::Relaxed) >= 32 {
-                        drop(stream);
-                        continue;
-                    }
-                    if admin && a.control_group.is_none() {
-                        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-                        let mut n = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-                        let ok = unsafe {
-                            libc::getsockopt(
-                                stream.as_raw_fd(),
-                                libc::SOL_SOCKET,
-                                libc::SO_PEERCRED,
-                                &mut cred as *mut _ as *mut _,
-                                &mut n,
-                            )
-                        };
-                        if ok != 0 || !(cred.uid == 0 || cred.uid == unsafe { libc::geteuid() }) {
+        let mut fds = [
+            libc::pollfd {
+                fd: read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: control.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if ready < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e).context("poll sockets");
+        }
+        if ready == 0 {
+            continue;
+        }
+        for ((listener, admin, clients, limit), pollfd) in [
+            (&read, false, &read_clients, MAX_READ_CLIENTS),
+            (&control, true, &control_clients, MAX_CONTROL_CLIENTS),
+        ]
+        .into_iter()
+        .zip(&fds)
+        {
+            if pollfd.revents & libc::POLLIN == 0 {
+                continue;
+            }
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if clients.load(Ordering::Relaxed) >= limit {
+                            drop(stream);
                             continue;
                         }
+                        if admin && a.control_group.is_none() {
+                            let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+                            let mut n = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+                            let ok = unsafe {
+                                libc::getsockopt(
+                                    stream.as_raw_fd(),
+                                    libc::SOL_SOCKET,
+                                    libc::SO_PEERCRED,
+                                    &mut cred as *mut _ as *mut _,
+                                    &mut n,
+                                )
+                            };
+                            if ok != 0 || !(cred.uid == 0 || cred.uid == unsafe { libc::geteuid() })
+                            {
+                                continue;
+                            }
+                        }
+                        clients.fetch_add(1, Ordering::Relaxed);
+                        let count = clients.clone();
+                        let service = service.clone();
+                        std::thread::spawn(move || {
+                            let _ = serve_client(stream, &service, admin);
+                            count.fetch_sub(1, Ordering::Relaxed);
+                        });
                     }
-                    clients.fetch_add(1, Ordering::Relaxed);
-                    let count = clients.clone();
-                    let service = service.clone();
-                    std::thread::spawn(move || {
-                        let _ = serve_client(stream, &service, admin);
-                        count.fetch_sub(1, Ordering::Relaxed);
-                    });
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e).context("accept client"),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e).context("accept client"),
             }
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
     for worker in rt.workers {
         worker

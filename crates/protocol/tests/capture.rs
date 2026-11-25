@@ -41,4 +41,33 @@ fn binary_counter_low_byte_is_not_an_error_sentinel() {
         ),
         11518
     );
+    assert_eq!(
+        railwatch_protocol::decode_counter(&report, 0xd1, None).unwrap(),
+        11518
+    );
+
+    // 254 s has the same wire bytes as the busy sentinel; accept only when elapsed time matches.
+    report[1] = 0xd0;
+    report[2..6].copy_from_slice(&254u32.to_le_bytes());
+    assert_eq!(
+        railwatch_protocol::decode_counter(&report, 0xd0, None),
+        Err(railwatch_protocol::Error::Busy)
+    );
+    assert_eq!(
+        railwatch_protocol::decode_counter(&report, 0xd0, Some((10_000, 1))),
+        Err(railwatch_protocol::Error::Busy)
+    );
+    assert_eq!(
+        railwatch_protocol::decode_counter(&report, 0xd0, Some((253, 1))).unwrap(),
+        254
+    );
+    // Repeated FE after a long gap or after already seeing 254 must not stick at 254.
+    assert_eq!(
+        railwatch_protocol::decode_counter(&report, 0xd0, Some((253, 5))),
+        Err(railwatch_protocol::Error::Busy)
+    );
+    assert_eq!(
+        railwatch_protocol::decode_counter(&report, 0xd0, Some((254, 1))),
+        Err(railwatch_protocol::Error::Busy)
+    );
 }

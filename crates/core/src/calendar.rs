@@ -13,7 +13,7 @@ pub fn timezone(explicit: Option<&str>) -> Result<Tz> {
     Ok(name.and_then(|s| s.parse().ok()).unwrap_or(chrono_tz::UTC))
 }
 
-fn start_of_day(date: NaiveDate, tz: Tz) -> Result<i64> {
+pub fn start_of_day(date: NaiveDate, tz: Tz) -> Result<i64> {
     // Some zones advance their clocks at midnight. Use the first existing minute.
     for minute in 0..1440 {
         let local = date

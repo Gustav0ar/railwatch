@@ -1,38 +1,27 @@
-import { VerticalBox, HorizontalBox, ScrollView, LineEdit, ComboBox, Palette } from "std-widgets.slint";
+import { ActionButton, DateField, SearchSelect, MaskedText } from "controls.slint";
+import { VerticalBox, HorizontalBox, ScrollView, LineEdit, ComboBox, SpinBox, Slider, CheckBox, Palette } from "std-widgets.slint";
 export struct Conductor { amps: string, level: float }
+export struct RailReading { label: string, volts: string, amps: string, watts: string }
+export struct TariffRow { key: string, date: string, price: string, raw-price: string, currency: string }
+export struct EnergyRow { period: string, wall: string, output: string, cost: string, observed: string }
 export struct IncidentRow { id: string, title: string, detail: string, critical: bool, acknowledged: bool }
-component ActionButton inherits Rectangle {
-    in property <string> text;
-    in property <bool> primary: false;
-    in property <bool> enabled: true;
-    callback clicked();
-    height: 36px; min-width: 100px; horizontal-stretch: 0;
-    background: #000; border-width: 1px; border-color: primary || focus.has-focus ? #70b7ff : #444;
-    opacity: enabled ? 1 : 0.45;
-    accessible-role: button; accessible-label: text; accessible-enabled: enabled;
-    accessible-action-default => { if enabled {root.clicked();} }
-    forward-focus: focus;
-    Text { vertical-stretch: 0; text: root.text; color: #fff; horizontal-alignment: center; vertical-alignment: center; font-size: 14px; }
-    TouchArea { width: parent.width; height: parent.height; enabled: root.enabled; clicked => {focus.focus();root.clicked();} }
-    focus := FocusScope { width: 0px; height: 0px; enabled: root.enabled; key-pressed(event) => {if event.text == " " || event.text == "\n" {root.clicked();return accept;} return reject;} }
-}
-component Label inherits Text { vertical-stretch: 0; color: #fff; font-size: 15px; }
+component Label inherits Text { vertical-stretch: 0; color: #fff; font-size: 16px; }
 component Heading inherits Label { font-size: 20px; font-weight: 600; }
 component Rule inherits Rectangle { height: 1px; background: #272727; }
 component Metric inherits VerticalBox {
     in property <string> caption;
     in property <string> value;
-    padding: 0px; spacing: 8px;
-    Text { vertical-stretch: 0; text: root.caption; color: #b0b0b0; font-size: 14px; }
-    Text { vertical-stretch: 0; text: root.value; color: #fff; font-size: 27px; }
+    padding: 0px; spacing: 8px; alignment: start; vertical-stretch: 0;
+    Text { vertical-stretch: 0; text: root.caption; color: #b0b0b0; font-size: 16px; }
+    Text { vertical-stretch: 0; text: root.value; color: #fff; font-size: 32px; }
 }
 component Connector inherits VerticalBox {
     in property <string> title;
     in property <[Conductor]> conductors;
     in property <string> summary;
-    padding: 0px; spacing: 12px;
+    padding: 0px; spacing: 12px; alignment: start; vertical-stretch: 0;
     Heading { text: root.title; }
-    HorizontalBox { height: 170px; padding: 0px; spacing: 10px;
+    HorizontalBox { height: 120px; padding: 0px; spacing: 8px;
         for pin[index] in root.conductors: VerticalBox {
             padding: 0px; spacing: 6px;
             Rectangle { vertical-stretch: 1;
@@ -42,12 +31,36 @@ component Connector inherits VerticalBox {
             Text { vertical-stretch: 0; text: index+1; color: #b0b0b0; horizontal-alignment: center; font-size: 13px; }
         }
     }
-    Label { text: root.summary; wrap: word-wrap; font-size: 14px; }
+    Label { text: root.summary; wrap: word-wrap; font-size: 15px; }
+}
+// The header and every reading share the same right-aligned numeric columns.
+component RailLine inherits Rectangle {
+    in property <RailReading> reading;
+    in property <bool> header: false;
+    height: 34px; min-width: 310px;
+    Label { text: root.reading.label; x: 0px; width: parent.width * 0.16; height: parent.height; vertical-alignment: center; color: root.header ? #b0b0b0 : #fff; }
+    for value[index] in [root.reading.volts, root.reading.amps, root.reading.watts]: Label {
+        text: value; x: parent.width * (0.16 + index * 0.28); width: parent.width * 0.28; height: parent.height;
+        horizontal-alignment: right; vertical-alignment: center;
+        color: root.header ? #b0b0b0 : #fff; font-weight: !root.header && index == 2 ? 600 : 400;
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: #272727; }
+}
+component EnergyLine inherits Rectangle {
+    in property <[string]> values;
+    in property <bool> header:false;
+    height:44px;
+    for value[index] in root.values: Label {
+        text:value; x:index * parent.width / 5; width:parent.width / 5 - 8px; height:parent.height;
+        font-size:14px; horizontal-alignment:index == 0 ? left : right; vertical-alignment:center; wrap:word-wrap;
+        color:root.header ? #b0b0b0 : #fff;
+    }
+    Rectangle {y:parent.height - 1px; height:1px; width:parent.width; background:#272727;}
 }
 export component App inherits Window {
     init => {Palette.color-scheme = ColorScheme.dark;}
     title: "Railwatch"; background: #000; preferred-width: 1220px; preferred-height: 850px; min-width: 900px; min-height: 620px;
-    default-font-family: "Adwaita Sans"; default-font-size: 15px;
+    default-font-family: "Adwaita Sans"; default-font-size: 16px;
     in-out property <int> page: 0;
     in-out property <string> device-name: "Railwatch";
     in-out property <string> status: "Connecting to railwatchd";
@@ -66,32 +79,147 @@ export component App inherits Window {
     in-out property <string> connector-two-summary;
     in-out property <[float]> graph;
     in-out property <float> graph-max: 500;
-    in-out property <[string]> rails;
-    in-out property <[string]> energy-rows;
+    in-out property <[RailReading]> rails;
+    in-out property <[EnergyRow]> energy-rows;
     in-out property <[string]> device-rows;
-    in-out property <[string]> cooling-rows;
+    in-out property <bool> cooling-loaded:false;
+    in-out property <bool> cooling-writable:false;
+    in-out property <bool> cooling-busy:false;
+    in-out property <bool> cooling-review:false;
+    in-out property <string> cooling-error;
+    in-out property <string> cooling-notice;
+    in-out property <string> cooling-reason:"Read settings to check available controls.";
+    in-out property <[string]> cooling-mode-names:["Read settings first"];
+    in-out property <int> cooling-mode:0;
+    in-out property <int> cooling-duty:0;
+    in-out property <bool> cooling-zero:false;
+    in-out property <int> cooling-original-mode:0;
+    in-out property <int> cooling-original-duty:0;
+    in-out property <bool> cooling-original-zero:false;
+    out property <bool> cooling-dirty: cooling-mode != cooling-original-mode || (cooling-mode == 1 && cooling-duty != cooling-original-duty) || cooling-zero != cooling-original-zero;
+    private property <bool> cooling-can-edit:cooling-loaded && cooling-writable && !cooling-busy && !stale;
+    in-out property <[string]> cooling-changes;
+    in-out property <string> cooling-actual:"Unavailable";
+    in-out property <string> cooling-demand:"Unavailable";
+    in-out property <bool> show-safeguard:false;
+    in-out property <bool> safeguard-loaded:false;
+    in-out property <bool> safeguard-enabled:false;
+    in-out property <string> safeguard-current;
+    in-out property <string> safeguard-imbalance;
+    in-out property <int> safeguard-ocp-delay:20;
+    in-out property <int> safeguard-diff-delay:20;
+    in-out property <int> safeguard-warning:180;
+    in-out property <bool> safeguard-original-enabled:false;
+    in-out property <string> safeguard-original-current:"";
+    in-out property <string> safeguard-original-imbalance:"";
+    in-out property <int> safeguard-original-ocp-delay:20;
+    in-out property <int> safeguard-original-diff-delay:20;
+    in-out property <int> safeguard-original-warning:180;
+    out property <bool> safeguard-dirty: safeguard-enabled != safeguard-original-enabled || safeguard-current != safeguard-original-current || safeguard-imbalance != safeguard-original-imbalance || safeguard-ocp-delay != safeguard-original-ocp-delay || safeguard-diff-delay != safeguard-original-diff-delay || safeguard-warning != safeguard-original-warning;
+    in-out property <bool> device-review:false;
+    in-out property <string> device-review-title;
+    in-out property <[string]> device-changes;
+    callback review-device(int);
+    callback apply-device();
+    callback revert-safeguard();
+    changed safeguard-enabled => {root.device-review=false;}
+    changed safeguard-current => {root.device-review=false;}
+    changed safeguard-imbalance => {root.device-review=false;}
+    changed safeguard-ocp-delay => {root.device-review=false;}
+    changed safeguard-diff-delay => {root.device-review=false;}
+    changed safeguard-warning => {root.device-review=false;}
+    changed cooling-mode => {root.cooling-review=false; root.device-review=false;}
+    changed cooling-duty => {root.cooling-review=false; root.device-review=false;}
+    changed cooling-zero => {root.cooling-review=false; root.device-review=false;}
+    callback read-cooling();
+    callback review-cooling();
+    callback revert-cooling();
+    callback apply-cooling();
     in-out property <[IncidentRow]> incidents;
     in-out property <string> from;
     in-out property <string> to;
-    in-out property <string> timezone: "America/Sao_Paulo";
+    in-out property <string> timezone: "UTC";
     in-out property <string> tariff-price: "1.00";
-    in-out property <string> tariff-currency: "BRL";
+    in-out property <string> billing-currency;
     in-out property <string> tariff-effective;
     in-out property <string> notice;
     in-out property <string> incident-detail;
     in-out property <int> period: 1;
     in-out property <bool> custom-range: false;
-    in-out property <[string]> tariff-rows;
-    in-out property <string> configuration-detail;
+    in-out property <[TariffRow]> tariff-rows;
+    in-out property <TariffRow> editing-tariff;
+    in-out property <TariffRow> removing-tariff;
+    in-out property <bool> editor-visible: false;
+    in-out property <bool> price-busy: false;
+    in-out property <string> price-error;
+    in-out property <string> range-error;
+    in-out property <string> date-mask;
+    in-out property <string> datetime-mask;
+    in-out property <string> currency-display;
+    in-out property <string> remove-message;
+    in-out property <string> calendar-title;
+    in-out property <[int]> calendar-days;
+    in-out property <[string]> calendar-weekdays;
+    in-out property <int> calendar-year;
+    in-out property <int> calendar-month;
+    in-out property <int> calendar-day;
+    in-out property <int> calendar-hour;
+    in-out property <int> calendar-minute;
+    in-out property <int> calendar-field;
+    callback mask-input(string, int, string, bool) -> MaskedText;
+    callback search-zones(string) -> [string];
+    callback search-currencies(string) -> [string];
+    callback choose-zone(string);
+    callback choose-currency(string);
+    callback prepare-calendar(int);
+    callback shift-calendar(int);
+    callback accept-calendar() -> bool;
+    callback edit-price(int);
+    callback add-price();
+    callback request-remove-price(int);
+    callback remove-price();
     callback query-energy(string,string,string,int);
-    callback save-tariff(string,string,string);
-    callback inspect();
+    callback save-tariff();
     callback acknowledge(string);
     callback evidence(string);
     callback export-data();
     callback refresh-incidents();
+    calendar := PopupWindow {
+        x: max(0px, (root.width - 380px) / 2); y: 120px; width: 380px;
+        height: root.calendar-field == 2 ? 370px : 425px; close-policy: close-on-click-outside;
+        Rectangle {background:#000; border-width:1px; border-color:#555;
+            VerticalBox {padding:16px; spacing:10px; alignment:start;
+                HorizontalBox {padding:0px; spacing:8px;
+                    ActionButton {text:"Previous"; min-width:80px; clicked => {root.shift-calendar(-1);}}
+                    Label {text:root.calendar-title; horizontal-stretch:1; horizontal-alignment:center;}
+                    ActionButton {text:"Next"; min-width:64px; clicked => {root.shift-calendar(1);}}
+                }
+                HorizontalBox {padding:0px; spacing:4px;
+                    for day in root.calendar-weekdays: Label {text:day; font-size:13px; horizontal-alignment:center; horizontal-stretch:1;}
+                }
+                for week in [0,1,2,3,4,5]: HorizontalBox {padding:0px; spacing:4px;
+                    for weekday in [0,1,2,3,4,5,6]: ActionButton {
+                        private property <int> day: root.calendar-days[week * 7 + weekday];
+                        text: day > 0 ? day : ""; enabled: day > 0; min-width:0px; height:30px; horizontal-stretch:1;
+                        primary:day == root.calendar-day;
+                        clicked => {root.calendar-day=self.day;}
+                    }
+                }
+                if root.calendar-field != 2: HorizontalBox {padding:0px; spacing:8px;
+                    Label {text:"Time";}
+                    SpinBox {minimum:0; maximum:23; value <=> root.calendar-hour; accessible-label:"Hour";}
+                    Label {text:":";}
+                    SpinBox {minimum:0; maximum:59; value <=> root.calendar-minute; accessible-label:"Minute";}
+                }
+                HorizontalBox {padding:0px; spacing:10px; alignment:start;
+                    ActionButton {text:"Use date"; primary:true; clicked => {if root.accept-calendar() {calendar.close();}}}
+                    ActionButton {text:"Cancel"; clicked => {calendar.close();}}
+                }
+            }
+        }
+    }
     VerticalBox { padding: 0px; spacing: 0px;
-        HorizontalBox { padding: 24px; spacing: 24px;
+        HorizontalBox { height: 88px; padding: 18px; spacing: 24px;
             VerticalBox { padding: 0px; horizontal-stretch: 1; Heading { text: root.device-name; } Text { vertical-stretch: 0; text: root.status; color: root.stale ? #f4c570 : #79c5a3; } }
             ActionButton { width: 132px; text: "Export data"; clicked => {root.export-data();} }
         }
@@ -99,19 +227,20 @@ export component App inherits Window {
         if root.problem != "": Rectangle { background: #000; height: 55px;
             Text { x: 24px; width: parent.width - 48px; height: parent.height; text: root.problem; color: #ff8096; wrap: word-wrap; vertical-alignment: center; }
         }
-        HorizontalBox { padding: 0px; spacing: 0px;
+        HorizontalBox { padding: 0px; spacing: 0px; vertical-stretch: 1;
             VerticalBox { width: 172px; padding: 18px; spacing: 10px;
                 for name[index] in ["Overview", "Energy & cost", "Incidents", "Cooling", "Device"]: ActionButton {
                     text: name; primary: root.page == index;
-                    clicked => {root.page=index; if index==2 {root.refresh-incidents();} if index==3 {root.inspect();}}
+                    clicked => {root.page=index; if index==2 {root.refresh-incidents();} if index==3 {root.read-cooling();}}
                 }
                 Rectangle { vertical-stretch: 1; }
                 Text { vertical-stretch: 0; text: "Railwatch\nLocal monitoring"; color: #b0b0b0; wrap: word-wrap; font-size: 13px; }
             }
             Rectangle { width: 1px; background: #272727; }
             ScrollView { horizontal-stretch: 1;
-                VerticalBox { padding: 24px; spacing: 24px;
-                    if root.page == 0: VerticalBox { padding: 0px; spacing: 24px;
+                VerticalBox { padding: 20px; spacing: 24px; alignment: start;
+                    // Keep readings together; surplus window height belongs below the content.
+                    if root.page == 0: VerticalBox { padding: 0px; spacing: 18px; alignment: start; vertical-stretch: 0;
                         HorizontalBox { padding: 0px;
                             Metric { caption: "DC output"; value: root.watts; }
                             Metric { caption: "PSU efficiency"; value: root.efficiency; }
@@ -119,57 +248,134 @@ export component App inherits Window {
                             Metric { caption: "Fan speed"; value: root.fan; }
                         }
                         Rule {}
-                        HorizontalBox { padding: 0px; spacing: 28px;
+                        HorizontalBox { padding: 0px; spacing: 28px; vertical-stretch: 0;
                             Connector { title: "Connector 1"; conductors: root.connector-one; summary: root.connector-one-summary; }
                             Connector { title: "Connector 2"; conductors: root.connector-two; summary: root.connector-two-summary; }
                         }
                         Rule {}
-                        HorizontalBox { padding: 0px; spacing: 24px;
-                            VerticalBox { padding: 0px; spacing: 12px;
+                        HorizontalBox { padding: 0px; spacing: 28px; vertical-stretch: 0;
+                            VerticalBox { padding: 0px; spacing: 0px; alignment: start; horizontal-stretch: 1;
+                                Heading { text: "DC rails"; }
+                                RailLine { header: true; reading: {label: "Rail", volts: "V", amps: "A", watts: "W"}; }
+                                for reading in root.rails: RailLine { reading: reading; }
+                            }
+                            VerticalBox { padding: 0px; spacing: 8px; alignment: start; horizontal-stretch: 1;
                                 Heading { text: "Today's energy"; }
-                                Label { text: root.energy; font-size: 24px; }
+                                Label { text: root.energy; font-size: 24px; wrap: word-wrap; }
                                 Text { vertical-stretch: 0; text: root.cost; color: #e8cb83; font-size: 23px; }
                                 Text { vertical-stretch: 0; text: root.coverage; color: #b0b0b0; wrap: word-wrap; }
                                 ActionButton { text: "Energy & cost"; clicked => {root.page=1;} }
                             }
-                            VerticalBox { padding: 0px; spacing: 12px;
-                                Heading { text: "DC rails"; }
-                                for row in root.rails: Label { text: row; font-size: 14px; }
-                            }
                         }
-                        Heading { text: "Output power · last 3 minutes"; }
-                        Rectangle { height: 110px;
-                            for value[index] in root.graph: Rectangle {
-                                x: index * parent.width / max(root.graph.length,1); width: max(1px,parent.width/max(root.graph.length,1)-1px);
-                                height: value < 0 ? 0px : parent.height * min(value / root.graph-max,1);
-                                y: parent.height - self.height; background: root.stale ? #777 : #70b7ff;
+                        VerticalBox { padding: 0px; spacing: 12px; alignment: start; vertical-stretch: 0;
+                            Heading { text: "Output power · last 3 minutes"; }
+                            Rectangle { height: 130px;
+                                for value[index] in root.graph: Rectangle {
+                                    x: index * parent.width / max(root.graph.length,1); width: max(1px,parent.width/max(root.graph.length,1)-1px);
+                                    height: value < 0 ? 0px : parent.height * min(value / root.graph-max,1);
+                                    y: parent.height - self.height; background: root.stale ? #777 : #70b7ff;
+                                }
                             }
                         }
                     }
-                    if root.page == 1: VerticalBox { padding: 0px; spacing: 18px;
+                    if root.page == 1: VerticalBox { padding: 0px; spacing: 14px; alignment: start;
                         Heading { text: "Energy & cost"; }
-                        Label { text: "Estimated wall input, calculated from output and efficiency."; wrap: word-wrap; }
-                        HorizontalBox { padding: 0px; spacing: 12px;
-                            VerticalBox { padding: 0px; Label { text: "From"; } LineEdit { text <=> root.from; } }
-                            VerticalBox { padding: 0px; Label { text: "Until"; } LineEdit { text <=> root.to; } }
+                        HorizontalBox { padding: 0px; spacing: 16px;
+                            VerticalBox { padding: 0px; spacing: 6px; Label { text: "From"; }
+                                DateField { text <=> root.from; mask: root.datetime-mask; label: "From date and time";
+                                    format-input(v,c,p,t) => {return root.mask-input(v,c,p,t);}
+                                    pick => {root.prepare-calendar(0); calendar.show();}
+                                }
+                            }
+                            VerticalBox { padding: 0px; spacing: 6px; Label { text: "Until"; }
+                                DateField { text <=> root.to; mask: root.datetime-mask; label: "Until date and time";
+                                    format-input(v,c,p,t) => {return root.mask-input(v,c,p,t);}
+                                    pick => {root.prepare-calendar(1); calendar.show();}
+                                }
+                            }
                         }
-                        HorizontalBox { padding: 0px;
-                            ComboBox { model: ["Hour","Day","Week","Month","Year"]; current-index <=> root.period; }
-                            LineEdit { text <=> root.timezone; placeholder-text: "Time zone"; }
-                            ActionButton { text: "Apply range"; clicked => {root.custom-range=true;root.query-energy(root.from,root.to,root.timezone,root.period);} }
+                        HorizontalBox { padding: 0px; spacing: 16px;
+                            VerticalBox { padding: 0px; spacing: 6px; horizontal-stretch: 0; Label {text: "Group by";}
+                                ComboBox { model: ["Hour","Day","Week","Month","Year"]; current-index <=> root.period; }
+                            }
+                            VerticalBox { padding: 0px; spacing: 6px; Label {text: "Timezone";}
+                                SearchSelect { value: root.timezone; label: "timezone";
+                                    search(value) => {return root.search-zones(value);}
+                                    selected(value) => {root.choose-zone(value);}
+                                }
+                            }
+                            VerticalBox { padding: 0px; alignment: end;
+                                ActionButton { text: "Apply range"; clicked => {root.query-energy(root.from,root.to,root.timezone,root.period);} }
+                            }
                         }
+                        if root.range-error != "": Label {text:root.range-error; color:#ff8096; wrap:word-wrap;}
+                        VerticalBox { padding: 0px; spacing: 0px; alignment: start;
+                            EnergyLine { header: true; values: ["Date", "Wall energy", "DC output", "Cost", "Observed"]; }
+                            for row in root.energy-rows: EnergyLine {values: [row.period,row.wall,row.output,row.cost,row.observed];}
+                            if root.energy-rows.length == 0: Label {text: "No recorded energy in this range.";}
+                        }
+                        Label {text: "Wall energy estimated from output and efficiency."; font-size:14px; color:#b0b0b0;}
                         Rule {}
-                        for row in root.energy-rows: Label { text: row; wrap: word-wrap; font-size: 14px; }
-                        Rule {}
-                        Heading { text: "Electricity price"; }
-                        for row in root.tariff-rows: Label {text:row;wrap:word-wrap;}
-                        Label { text: "A dated price applies to recorded energy from that minute onward."; wrap: word-wrap; }
                         HorizontalBox { padding: 0px;
-                            VerticalBox { padding: 0px; Label { text: "Price per kWh"; } LineEdit { text <=> root.tariff-price; } }
-                            VerticalBox { padding: 0px; Label { text: "Currency"; } LineEdit { text <=> root.tariff-currency; } }
-                            VerticalBox { padding: 0px; Label { text: "Effective from"; } LineEdit { text <=> root.tariff-effective; } }
+                            Heading { text: "Electricity prices"; horizontal-stretch: 1; }
+                            ActionButton {text: "Add price"; enabled: !root.price-busy; clicked => {root.add-price();}}
                         }
-                        ActionButton { text: "Add dated price"; clicked => {root.save-tariff(root.tariff-price,root.tariff-currency,root.tariff-effective);} }
+                        HorizontalBox { padding:0px; spacing:16px;
+                            Label {text:"Currency";}
+                            SearchSelect {value:root.currency-display; label:"currency"; width:300px; enabled:!root.price-busy;
+                                search(value) => {return root.search-currencies(value);}
+                                selected(value) => {root.choose-currency(value);}
+                            }
+                            Label {text:"Applies to all prices and costs. Changing it does not convert amounts."; font-size:14px; color:#b0b0b0; wrap:word-wrap; horizontal-stretch:1;}
+                        }
+                        VerticalBox {padding:0px; spacing:0px; alignment:start;
+                            HorizontalBox { padding: 0px; spacing: 16px;
+                                Label {text: "Effective from"; color:#b0b0b0; min-width:0px; preferred-width:0px; horizontal-stretch:1;}
+                                Label {text: "Price / kWh" + (root.billing-currency == "" ? "" : " (" + root.billing-currency + ")"); color:#b0b0b0; min-width:0px; preferred-width:0px; horizontal-stretch:1;}
+                                Label {text: "Actions"; color:#b0b0b0; width:176px;}
+                            }
+                            for row[index] in root.tariff-rows: VerticalBox { padding: 0px; spacing: 0px;
+                                HorizontalBox { padding-top: 6px; padding-bottom: 6px; padding-left:0px; padding-right:0px; spacing:16px;
+                                    Label {text:row.date; min-width:0px; preferred-width:0px; horizontal-stretch:1;}
+                                    Label {text:row.price; min-width:0px; preferred-width:0px; horizontal-stretch:1;}
+                                    HorizontalBox {width:176px; padding:0px; spacing:16px;
+                                        ActionButton {text:"Edit"; min-width:80px; enabled:!root.price-busy; clicked => {root.edit-price(index);}}
+                                        ActionButton {text:"Remove"; min-width:80px; enabled:!root.price-busy; clicked => {root.request-remove-price(index);}}
+                                    }
+                                }
+                                Rule {}
+                            }
+                            if root.tariff-rows.length == 0: Label {text:"No electricity prices yet.";}
+                        }
+                        Label {text:"Each price applies until the next effective date."; font-size:14px; color:#b0b0b0;}
+                        if root.removing-tariff.key != "": VerticalBox {padding:0px; spacing:12px; alignment:start;
+                            Label {text:root.remove-message; wrap:word-wrap;}
+                            HorizontalBox { padding: 0px; alignment: start; spacing: 12px;
+                                ActionButton {text:"Remove price"; enabled:!root.price-busy; clicked => {root.remove-price();}}
+                                ActionButton {text:"Cancel"; enabled:!root.price-busy; clicked => {root.removing-tariff = {key:"",date:"",price:"",raw-price:"",currency:""};}}
+                            }
+                        }
+                        if root.editor-visible: VerticalBox {padding:0px; spacing:14px; alignment:start;
+                            Heading {text:root.editing-tariff.key == "" ? "Add price" : "Edit price";}
+                            HorizontalBox { padding: 0px; spacing: 14px;
+                                VerticalBox {padding:0px; spacing:6px;
+                                    Label {text:"Effective from";}
+                                    DateField {text <=> root.tariff-effective; mask:root.date-mask; with-time:false; label:"Price effective date";
+                                        format-input(v,c,p,t) => {return root.mask-input(v,c,p,t);}
+                                        pick => {root.prepare-calendar(2);calendar.show();}
+                                    }
+                                }
+                                VerticalBox {padding:0px; spacing:6px;
+                                    Label {text:"Price per kWh";}
+                                    LineEdit {text <=> root.tariff-price; accessible-label:"Price per kWh";}
+                                }
+                            }
+                            HorizontalBox { padding: 0px; alignment: start; spacing: 12px;
+                                ActionButton {text:root.price-busy ? "Saving…" : root.editing-tariff.key == "" ? "Save price" : "Save changes"; primary:true; enabled:!root.price-busy; clicked => {root.save-tariff();}}
+                                ActionButton {text:"Cancel"; enabled:!root.price-busy; clicked => {root.editor-visible=false;root.price-error="";}}
+                            }
+                        }
+                        if root.price-error != "": Label {text:root.price-error; color:#ff8096; wrap:word-wrap;}
                     }
                     if root.page == 2: VerticalBox { padding: 0px; spacing: 16px;
                         Heading { text: "Incident history"; }
@@ -185,13 +391,104 @@ export component App inherits Window {
                         }
                         if root.incident-detail != "": Label { text: root.incident-detail; wrap: word-wrap; }
                     }
-                    if root.page == 3: VerticalBox { padding: 0px; spacing: 18px;
-                        Heading { text: "Cooling"; }
-                        for row in root.cooling-rows: Label { text: row; wrap: word-wrap; }
+                    if root.page == 3: VerticalBox { padding:0px; spacing:18px; alignment:start;
+                        HorizontalBox {padding:0px;
+                            Heading {text:"Cooling & device"; horizontal-stretch:1;}
+                            ActionButton {text:root.cooling-busy ? "Reading / applying…" : "Read settings"; min-width:150px; enabled:!root.cooling-busy; clicked => {root.read-cooling();}}
+                        }
+                        HorizontalBox {padding:0px; spacing:16px;
+                            Metric {caption:"Fan speed"; value:root.fan;}
+                            Metric {caption:"Temperature"; value:root.temperature;}
+                            Metric {caption:"Actual duty"; value:root.cooling-actual;}
+                            Metric {caption:"Firmware demand"; value:root.cooling-demand;}
+                        }
                         Rule {}
-                        Label { text: "Fan mode names and write behavior are still being verified. Current hardware settings are available for inspection."; wrap: word-wrap; }
-                        Label {text:root.configuration-detail;wrap:word-wrap;}
-                        ActionButton { text: "Read device settings"; clicked => {root.inspect();} }
+                        Heading {text:"Fan control";}
+                        HorizontalBox {padding:0px; spacing:28px;
+                            VerticalBox {padding:0px; spacing:6px; horizontal-stretch:1;
+                                Label {text:"Control mode";}
+                                ComboBox {model:root.cooling-mode-names; current-index <=> root.cooling-mode; enabled:root.cooling-can-edit;}
+                            }
+                            VerticalBox {padding:0px; spacing:6px; horizontal-stretch:1;
+                                Label {text:"Requested fan duty";}
+                                HorizontalBox {padding:0px; spacing:12px;
+                                    Slider {minimum:0; maximum:100; value:root.cooling-duty; enabled:root.cooling-can-edit && root.cooling-mode == 1; changed(value) => {root.cooling-duty=round(value);}}
+                                    SpinBox {minimum:0; maximum:100; max-width:110px; value <=> root.cooling-duty; enabled:root.cooling-can-edit && root.cooling-mode == 1; accessible-label:"Requested fan duty percentage";}
+                                    Label {text:"%";}
+                                }
+                            }
+                        }
+                        CheckBox {text:"Allow fan to stop at low load"; checked <=> root.cooling-zero; enabled:root.cooling-can-edit;}
+                        Label {text:root.cooling-reason; color:#b0b0b0; font-size:14px; wrap:word-wrap;}
+                        HorizontalBox {padding:0px; spacing:12px; alignment:start;
+                            ActionButton {text:"Review changes"; min-width:132px; primary:true; enabled:root.cooling-can-edit && root.cooling-dirty; clicked => {root.review-cooling();}}
+                            ActionButton {text:"Revert edits"; enabled:!root.cooling-busy && root.cooling-dirty; clicked => {root.revert-cooling();}}
+                        }
+                        if root.cooling-review: VerticalBox {padding:0px; spacing:10px; alignment:start;
+                            Rule {}
+                            Heading {text:"Review cooling changes";}
+                            for change in root.cooling-changes: Label {text:change; wrap:word-wrap;}
+                            Label {text:"Use Save to PSU separately to retain settings across power loss."; font-size:14px; color:#b0b0b0; wrap:word-wrap;}
+                            HorizontalBox {padding:0px; spacing:12px; alignment:start;
+                                ActionButton {text:"Apply changes"; min-width:130px; primary:true; enabled:root.cooling-can-edit; clicked => {root.apply-cooling();}}
+                                ActionButton {text:"Keep editing"; min-width:120px; enabled:!root.cooling-busy; clicked => {root.cooling-review=false;}}
+                            }
+                        }
+                        if root.cooling-error != "": Label {text:root.cooling-error; color:#ff8096; wrap:word-wrap;}
+                        if root.cooling-notice != "": Label {text:root.cooling-notice; color:#79c5a3; wrap:word-wrap; font-size:14px;}
+                        Rule {}
+                        HorizontalBox {padding:0px; spacing:28px; alignment:start;
+                            VerticalBox {padding:0px; spacing:10px; horizontal-stretch:1; alignment:start;
+                                Heading {text:"GPU Safeguard";}
+                                ActionButton {text:root.show-safeguard ? "Hide thresholds and timing" : "Thresholds and timing"; min-width:235px; clicked => {root.show-safeguard=!root.show-safeguard;}}
+                                if root.show-safeguard: VerticalBox {padding:0px; spacing:8px; alignment:start;
+                                    CheckBox {text:"GPU Safeguard enabled"; checked <=> root.safeguard-enabled; enabled:root.cooling-can-edit && root.safeguard-loaded;}
+                                    HorizontalBox {padding:0px;
+                                        Label {text:"Current limit (10–14 A)"; horizontal-stretch:1;}
+                                        LineEdit {text <=> root.safeguard-current; max-width:110px; enabled:root.cooling-can-edit && root.safeguard-loaded; accessible-label:"Safeguard current limit in amperes";}
+                                    }
+                                    HorizontalBox {padding:0px;
+                                        Label {text:"Imbalance limit (4–8 A)"; horizontal-stretch:1;}
+                                        LineEdit {text <=> root.safeguard-imbalance; max-width:110px; enabled:root.cooling-can-edit && root.safeguard-loaded; accessible-label:"Safeguard imbalance limit in amperes";}
+                                    }
+                                    HorizontalBox {padding:0px;
+                                        Label {text:"Overcurrent delay (5–30 s)"; horizontal-stretch:1;}
+                                        SpinBox {value <=> root.safeguard-ocp-delay; minimum:5; maximum:30; max-width:110px; enabled:root.cooling-can-edit && root.safeguard-loaded;}
+                                    }
+                                    HorizontalBox {padding:0px;
+                                        Label {text:"Imbalance delay (5–30 s)"; horizontal-stretch:1;}
+                                        SpinBox {value <=> root.safeguard-diff-delay; minimum:5; maximum:30; max-width:110px; enabled:root.cooling-can-edit && root.safeguard-loaded;}
+                                    }
+                                    HorizontalBox {padding:0px;
+                                        Label {text:"Warning duration (30–240 s)"; horizontal-stretch:1;}
+                                        SpinBox {value <=> root.safeguard-warning; minimum:30; maximum:240; max-width:110px; enabled:root.cooling-can-edit && root.safeguard-loaded;}
+                                    }
+                                    Label {text:"Delays require a sustained fault. Warning duration starts when the alarm triggers."; font-size:14px; color:#b0b0b0; wrap:word-wrap;}
+                                    HorizontalBox {padding:0px; spacing:12px;
+                                        ActionButton {text:"Review protection changes"; min-width:205px; enabled:root.cooling-can-edit && root.safeguard-loaded && root.safeguard-dirty; clicked => {root.review-device(0);}}
+                                        ActionButton {text:"Revert edits"; enabled:!root.cooling-busy && root.safeguard-dirty; clicked => {root.revert-safeguard();}}
+                                    }
+                                }
+                            }
+                            VerticalBox {padding:0px; spacing:10px; horizontal-stretch:1; alignment:start;
+                                Heading {text:"Device actions";}
+                                Label {text:"Hardware buzzer";}
+                                Label {text:"Sends the device's buzzer-switch command. On/off state is not reported."; font-size:14px; color:#b0b0b0; wrap:word-wrap;}
+                                ActionButton {text:"Switch buzzer…"; min-width:230px; enabled:root.cooling-can-edit; clicked => {root.review-device(1);}}
+                                Label {text:"Save to PSU";}
+                                Label {text:root.cooling-dirty && root.safeguard-dirty ? "Apply or revert fan and protection edits before saving." : root.cooling-dirty ? "Apply or revert fan edits before saving." : root.safeguard-dirty ? "Review and apply protection edits before saving." : "Saves the applied fan and protection settings to the device."; font-size:14px; color:#b0b0b0; wrap:word-wrap;}
+                                ActionButton {text:"Save to PSU…"; min-width:230px; enabled:root.cooling-can-edit && root.safeguard-loaded && !root.cooling-dirty && !root.safeguard-dirty; clicked => {root.review-device(2);}}
+                            }
+                        }
+                        if root.device-review: VerticalBox {padding:0px; spacing:10px; alignment:start;
+                            Rule {}
+                            Heading {text:root.device-review-title;}
+                            for change in root.device-changes: Label {text:change; wrap:word-wrap;}
+                            HorizontalBox {padding:0px; spacing:12px; alignment:start;
+                                ActionButton {text:"Confirm"; primary:true; enabled:root.cooling-can-edit; clicked => {root.apply-device();}}
+                                ActionButton {text:"Cancel"; enabled:!root.cooling-busy; clicked => {root.device-review=false;}}
+                            }
+                        }
                     }
                     if root.page == 4: VerticalBox { padding: 0px; spacing: 18px;
                         Heading { text: "Device & service"; }

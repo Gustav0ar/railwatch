@@ -7,11 +7,21 @@ method Incidents(active: ?bool, limit: ?int) -> (incidents: []object)
 method Evidence(id: string) -> (samples: []object)
 method Samples(device_id: string, from_ms: int, to_ms: int, limit: ?int) -> (samples: []object)
 method Energy(device_id: string, from_ms: int, to_ms: int, period: ?string, timezone: ?string) -> (from_ms: int, to_ms: int, timezone: string, basis: string, buckets: []object)
-method Tariffs() -> (tariffs: []object)
+method Tariffs() -> (tariffs: []object, currency: ?string)
 method Policy() -> (revision: int, policy: object)
 # The following methods require the private control socket.
 method Acknowledge(id: string) -> (acknowledged: string)
 method SetTariff(tariff: object, replace: ?bool) -> (tariff: object)
+# Date is YYYY-MM-DD in the selected IANA timezone. One price per local calendar day.
+# Original is the complete opened tariff, required when editing or removing an existing price.
+# Currency is global. Setting it relabels amounts without converting them.
+method SetCurrency(currency: string, expected: ?string) -> (currency: string)
+method SaveDailyTariff(date: string, timezone: string, microcurrency_per_kwh: int, original: ?object) -> (tariff: object)
+method RemoveTariff(original: object) -> (removed: int)
 method SetPolicy(expected_revision: int, policy: object) -> (revision: int)
+# Cooling writes require a qualified model; compare the complete settings and attachment session.
+method CoolingConfiguration() -> (configuration: object)
+method ApplyCooling(device_id: string, session_id: string, expected: object, mode: string, duty_percent: int, zero_fan: bool) -> (configuration: object)
+method ApplyDevice(device_id: string, session_id: string, action: object) -> (configuration: object)
 method Inspect() -> (fan_setting_report: []int, fan_duty_report: []int, safeguard_report: []int, writes_available: bool, reason: string)
 error Failed(message: string)

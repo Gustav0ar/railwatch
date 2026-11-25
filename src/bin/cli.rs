@@ -117,8 +117,9 @@ enum Command {
         to: String,
         #[arg(long, value_enum, default_value = "day")]
         period: Period,
-        #[arg(long, default_value = "America/Sao_Paulo")]
-        timezone: String,
+        /// Calendar time zone; defaults to the system zone.
+        #[arg(long)]
+        timezone: Option<String>,
         #[arg(long)]
         csv: Option<PathBuf>,
     },
@@ -149,6 +150,18 @@ enum TariffCommand {
         effective: String,
         #[arg(long)]
         replace: bool,
+    },
+    /// Set or change the global ISO 4217 billing currency (relabels amounts without conversion).
+    Currency {
+        currency: String,
+        /// Optional expected current currency (empty string for none). Defaults to the current value.
+        #[arg(long)]
+        expected: Option<String>,
+    },
+    /// Remove the price starting at an exact effective time.
+    Remove {
+        #[arg(long)]
+        effective: String,
     },
 }
 #[derive(Subcommand)]
@@ -247,7 +260,7 @@ fn main() -> Result<()> {
         }
         Command::Discover => serde_json::to_value(discover()?)?,
         Command::Probe { device, output } => {
-            let mut d = HidDevice::open(device.as_deref())?;
+            let mut d = HidDevice::open_with_captures(device.as_deref())?;
             let mut t = d.telemetry()?;
             t.session_id = uuid::Uuid::new_v4().to_string();
             t.captured_at_ms = chrono::Utc::now().timestamp_millis();
@@ -297,10 +310,11 @@ fn main() -> Result<()> {
             timezone,
             csv,
         } => {
+            let timezone = railwatch::calendar::timezone(timezone.as_deref())?;
             let v = call(
                 &monitor,
                 "Energy",
-                json!({"device_id":device_id,"from_ms":timestamp(&from)?,"to_ms":timestamp(&to)?,"period":period.name(),"timezone":timezone}),
+                json!({"device_id":device_id,"from_ms":timestamp(&from)?,"to_ms":timestamp(&to)?,"period":period.name(),"timezone":timezone.name()}),
             )?;
             if let Some(p) = csv {
                 write_csv(&p, &v)?;
@@ -319,6 +333,33 @@ fn main() -> Result<()> {
                 "SetTariff",
                 json!({"tariff":Tariff{effective_at_ms:timestamp(&effective)?,microcurrency_per_kwh:parse_price(&price)?,currency},"replace":replace}),
             )?,
+            TariffCommand::Currency { currency, expected } => {
+                let expected = match expected {
+                    Some(v) if v.is_empty() => None,
+                    Some(v) => Some(v),
+                    None => {
+                        let current: railwatch_client::TariffsReply =
+                            railwatch_client::call_typed(&control, "Tariffs", json!({}))?;
+                        current.currency
+                    }
+                };
+                call(
+                    &control,
+                    "SetCurrency",
+                    json!({"currency":currency,"expected":expected}),
+                )?
+            }
+            TariffCommand::Remove { effective } => {
+                let at = timestamp(&effective)?;
+                let current: railwatch_client::TariffsReply =
+                    railwatch_client::call_typed(&control, "Tariffs", json!({}))?;
+                let original = current
+                    .tariffs
+                    .into_iter()
+                    .find(|t| t.effective_at_ms == at)
+                    .context("no tariff found at that effective time")?;
+                call(&control, "RemoveTariff", json!({"original":original}))?
+            }
         },
         Command::Policy { command } => match command {
             PolicyCommand::Get => call(&monitor, "Policy", json!({}))?,
