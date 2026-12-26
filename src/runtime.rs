@@ -14,6 +14,7 @@ pub use railwatch_core::{
 use railwatch_hardware::cooling::SimulatedCooling;
 use std::{
     collections::VecDeque,
+    os::unix::net::UnixStream,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -25,6 +26,15 @@ use std::{
 };
 
 pub static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Install once before starting workers. A signal wakes the reader even if it arrived before poll.
+pub fn shutdown_socket() -> std::io::Result<UnixStream> {
+    let (reader, writer) = UnixStream::pair()?;
+    signal_hook::low_level::pipe::register(libc::SIGTERM, writer.try_clone()?)?;
+    signal_hook::low_level::pipe::register(libc::SIGINT, writer)?;
+    Ok(reader)
+}
+
 const STORAGE_QUEUE_SIZE: usize = 16;
 const MAX_PENDING_EVENTS: usize = 256;
 const MAX_PENDING_EVIDENCE: usize = 2048;
@@ -39,6 +49,7 @@ pub struct Runtime {
     pub workers: Vec<thread::JoinHandle<()>>,
 }
 pub enum DeviceCommand {
+    Shutdown,
     Inspect(mpsc::Sender<Result<serde_json::Value>>),
     Device {
         change: ApplyDevice,
@@ -99,7 +110,7 @@ pub fn start(
                     eprintln!("history could not be flushed: {}", result.unwrap_err());
                     return;
                 }
-                pause(Duration::from_secs(1));
+                thread::park_timeout(Duration::from_secs(1));
             }
         }
     });
@@ -365,6 +376,7 @@ fn handle_command(
     live_shared: &Shared,
 ) {
     match command {
+        DeviceCommand::Shutdown => {}
         DeviceCommand::Inspect(reply) => {
             let result = match device.as_mut() {
                 Some(d) => inspect(d),
@@ -451,9 +463,8 @@ fn wait_or_command(
         if remaining.is_zero() {
             break;
         }
-        let step = remaining.min(Duration::from_millis(50));
-        match command_rx.recv_timeout(step) {
-            Ok(command) => handle_command(
+        match command_rx.recv_timeout(remaining) {
+            Ok(command) if !STOP.load(Ordering::Relaxed) => handle_command(
                 command,
                 simulate,
                 device,
@@ -462,8 +473,7 @@ fn wait_or_command(
                 session,
                 live_shared,
             ),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            _ => break,
         }
     }
 }
@@ -482,14 +492,6 @@ fn bound_pending(
         let mut state = shared.lock().unwrap();
         state.dropped_incident_updates += lost_events as u64;
         state.dropped_evidence_samples += lost_evidence as u64;
-    }
-}
-fn pause(d: Duration) {
-    let deadline = Instant::now() + d;
-    while Instant::now() < deadline && !STOP.load(Ordering::Relaxed) {
-        thread::sleep(
-            Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
-        );
     }
 }
 fn inspect(d: &mut HidDevice) -> Result<serde_json::Value> {

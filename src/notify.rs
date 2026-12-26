@@ -1,5 +1,4 @@
 //! The user-session notifier is the only desktop sound owner. Never sends PSU buzzer commands.
-use crate::runtime::STOP;
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use railwatch_client::{Connection, IncidentSummary, IncidentsReply};
@@ -8,11 +7,10 @@ use serde_json::json;
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
-    io::Write,
+    io::{ErrorKind, Read, Write},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -52,10 +50,6 @@ struct Delivery {
     attempts: u8,
     last_at_ms: i64,
     error: Option<String>,
-}
-
-extern "C" fn stop_signal(_: libc::c_int) {
-    STOP.store(true, Ordering::Relaxed);
 }
 
 fn load_silence(dir: &Path) -> i64 {
@@ -124,10 +118,8 @@ pub fn run(command: NotifyCommand, runtime: &Path) -> Result<()> {
             println!("Desktop notification and audio player completed successfully.");
         }
         NotifyCommand::Run { silent } => {
-            unsafe {
-                libc::signal(libc::SIGTERM, stop_signal as *const () as usize);
-                libc::signal(libc::SIGINT, stop_signal as *const () as usize);
-            }
+            let mut shutdown = crate::runtime::shutdown_socket()?;
+            shutdown.set_read_timeout(Some(Duration::from_secs(2)))?;
             let lock = OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -143,7 +135,7 @@ pub fn run(command: NotifyCommand, runtime: &Path) -> Result<()> {
             let mut state = load(&state_path)?;
             let mut cooldowns: BTreeMap<String, u64> = BTreeMap::new();
             let mut conn = Connection::new(runtime.join("monitor.sock"));
-            while !STOP.load(Ordering::Relaxed) {
+            loop {
                 match conn
                     .call_typed::<IncidentsReply<IncidentSummary>>("ActiveIncidents", json!({}))
                 {
@@ -234,12 +226,10 @@ pub fn run(command: NotifyCommand, runtime: &Path) -> Result<()> {
                     }
                     Err(e) => eprintln!("notifier waiting for daemon: {e:#}"),
                 }
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < deadline && !STOP.load(Ordering::Relaxed) {
-                    std::thread::sleep(
-                        Duration::from_millis(50)
-                            .min(deadline.saturating_duration_since(Instant::now())),
-                    );
+                match shutdown.read_exact(&mut [0]) {
+                    Ok(()) => break,
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                    Err(e) => return Err(e.into()),
                 }
             }
         }

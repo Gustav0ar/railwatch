@@ -2,12 +2,116 @@ use crate::{Action, App, EnergyRow, MaskedText, TariffRow, localization, queue_a
 use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, NaiveDate, TimeZone, Timelike};
 use chrono_tz::Tz;
-use railwatch_client::{EnergyReply, TariffsReply};
-use railwatch_core::pricing::{Tariff, currencies};
+use railwatch_client::{Connection, EnergyReply, TariffsReply};
+use railwatch_core::{
+    model::Snapshot,
+    pricing::{Tariff, currencies},
+};
+use serde_json::json;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::sync::mpsc;
 
 pub use localization::current as locale;
+
+/// Keep only the request and its freshness, never a second copy of the result rows.
+struct SelectedRange {
+    from: i64,
+    to: i64,
+    zone: String,
+    period: &'static str,
+    dirty: bool,
+}
+
+impl SelectedRange {
+    fn load(&mut self, monitor: &mut Connection, device: &str) -> Result<EnergyReply> {
+        let reply = monitor.call_typed(
+            "Energy",
+            json!({
+                "device_id": device, "from_ms": self.from, "to_ms": self.to,
+                "timezone": self.zone, "period": self.period,
+            }),
+        )?;
+        self.dirty = false;
+        Ok(reply)
+    }
+}
+
+#[derive(Default)]
+pub struct History {
+    pub device: String,
+    selection: Option<SelectedRange>,
+    started_at: i64,
+    persisted: Option<i64>,
+    prices: Option<TariffsReply>,
+}
+
+impl History {
+    pub fn select(
+        &mut self,
+        monitor: &mut Connection,
+        from: i64,
+        to: i64,
+        zone: String,
+        period: i32,
+    ) -> Result<EnergyReply> {
+        ensure!(
+            !self.device.is_empty(),
+            "No recorded device available for energy history."
+        );
+        ensure!(from < to, "Until must be later than From.");
+        let period = ["hour", "day", "week", "month", "year"]
+            .get(period as usize)
+            .context("Invalid period")?;
+        let mut range = SelectedRange {
+            from,
+            to,
+            zone,
+            period,
+            dirty: true,
+        };
+        let reply = range.load(monitor, &self.device)?;
+        self.selection = Some(range);
+        Ok(reply)
+    }
+
+    pub fn observe(&mut self, snapshot: &Snapshot) {
+        let changed = snapshot
+            .device
+            .as_ref()
+            .is_some_and(|d| d.id != self.device);
+        if let Some(range) = &mut self.selection {
+            // Follow committed data through the final minute, including delayed storage writes.
+            let within = |at: i64| at.clamp(range.from, range.to);
+            range.dirty |= changed
+                || self.started_at != snapshot.started_at_ms
+                || self.persisted.map(within) != snapshot.last_persisted_at_ms.map(within);
+        }
+        if let Some(device) = &snapshot.device {
+            self.device.clone_from(&device.id);
+        }
+        self.started_at = snapshot.started_at_ms;
+        self.persisted = snapshot.last_persisted_at_ms;
+    }
+
+    pub fn update_prices(&mut self, prices: &TariffsReply) -> bool {
+        if self.prices.as_ref() == Some(prices) {
+            return false;
+        }
+        self.prices = Some(prices.clone());
+        if let Some(range) = &mut self.selection {
+            range.dirty = true;
+        }
+        true
+    }
+
+    pub fn refresh(&mut self, monitor: &mut Connection) -> Result<Option<EnergyReply>> {
+        self.selection
+            .as_mut()
+            .filter(|range| range.dirty)
+            .map(|range| range.load(monitor, &self.device))
+            .transpose()
+    }
+}
 
 pub fn currency_label(code: &str) -> String {
     currencies()

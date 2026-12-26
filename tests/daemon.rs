@@ -212,12 +212,40 @@ fn daemon_sends_systemd_ready_notification() {
 }
 impl Drop for Daemon {
     fn drop(&mut self) {
+        if let Ok(Some(_)) = self.0.try_wait() {
+            return;
+        }
         unsafe {
             libc::kill(self.0.id() as i32, libc::SIGTERM);
         }
         let _ = self.0.wait();
     }
 }
+
+#[test]
+fn notifier_exits_cleanly_during_the_two_second_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = start(dir.path(), &[]);
+    let mut notifier = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_railwatch"))
+            .env("XDG_STATE_HOME", dir.path())
+            .arg("--runtime-dir")
+            .arg(dir.path().join("run"))
+            .args(["notify", "run", "--silent"])
+            .spawn()
+            .unwrap(),
+    );
+    wait_until(|| dir.path().join("railwatch/notifier.lock").exists());
+    let start = Instant::now();
+    assert_eq!(
+        unsafe { libc::kill(notifier.0.id() as i32, libc::SIGTERM) },
+        0
+    );
+    wait_until(|| notifier.0.try_wait().unwrap().is_some());
+    assert!(notifier.0.wait().unwrap().success());
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
 fn start(dir: &Path, extra: &[&str]) -> Daemon {
     let child = Command::new(env!("CARGO_BIN_EXE_railwatchd"))
         .args(["--simulate", "--runtime-dir"])

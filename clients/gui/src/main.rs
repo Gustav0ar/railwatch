@@ -451,18 +451,15 @@ fn main() -> Result<()> {
         let control = args.runtime_dir.join("control.sock");
         let mut monitor = Connection::new(socket);
         let mut graph = PowerGraph::default();
-        let mut device = String::new();
+        let mut history = energy::History::default();
         let mut next = Instant::now();
         let mut energy_tick = 0u8;
-        let mut selected_range: Option<(i64, i64, String, i32)> = None;
         while run.load(Ordering::Relaxed) {
             if Instant::now() >= next {
                 next = Instant::now() + Duration::from_secs(1);
                 match monitor.call_typed::<SnapshotReply>("Snapshot", json!({})) {
                     Ok(reply) => {
-                        if let Some(live) = reply.snapshot.device.as_ref() {
-                            device = live.id.clone();
-                        }
+                        history.observe(&reply.snapshot);
                         graph.observe(&reply);
                         let g = graph.values.clone();
                         let _ = updates.deliver(move |ui, cooling| {
@@ -479,10 +476,10 @@ fn main() -> Result<()> {
                     }
                 }
                 if energy_tick == 0 && run.load(Ordering::Relaxed) {
-                    if device.is_empty()
+                    if history.device.is_empty()
                         && let Some(recorded) = resolve_recorded_device(&mut monitor)
                     {
-                        device = recorded;
+                        history.device = recorded;
                     }
                     let now = chrono::Utc::now();
                     let today = railwatch_core::calendar::today(now, timezone).ok();
@@ -500,14 +497,14 @@ fn main() -> Result<()> {
                             });
                         }
                     }
-                    if !device.is_empty() {
+                    if !history.device.is_empty() {
                         let start = today
                             .map(|(start, _)| start)
                             .unwrap_or(now.timestamp_millis() / 60000 * 60000);
                         let end = now.timestamp_millis() / 60000 * 60000 + 60000;
                         if let Ok(reply) = monitor.call_typed::<EnergyReply>(
                             "Energy",
-                            json!({"device_id":device,"from_ms":start,"to_ms":end,"period":"day","timezone":timezone.name()}),
+                            json!({"device_id":history.device,"from_ms":start,"to_ms":end,"period":"day","timezone":timezone.name()}),
                         ) {
                             let elapsed = (now.timestamp_millis() - start).max(1) as f64;
                             let _ = updates.deliver(move |ui, _| {
@@ -517,25 +514,22 @@ fn main() -> Result<()> {
                                 energy::apply_today(ui, &reply, Some(elapsed));
                             });
                         }
-                        if run.load(Ordering::Relaxed)
-                            && let Some((from, to, zone, period)) = &selected_range
-                            && let Ok(reply) = monitor.call_typed::<EnergyReply>(
-                                "Energy",
-                                json!({"device_id":device,"from_ms":from,"to_ms":to,"timezone":zone,"period":(["hour","day","week","month","year"][*period as usize])}),
-                            )
-                        {
-                            let _ = updates.deliver(move |ui, _| {
-                                ui.set_energy_rows(energy::rows(&reply));
-                            });
-                        }
                     }
                     if run.load(Ordering::Relaxed)
                         && let Ok(reply) = monitor.call_typed::<TariffsReply>("Tariffs", json!({}))
+                        && history.update_prices(&reply)
                     {
                         let _ = updates.deliver(move |ui, _| {
                             if let Err(e) = energy::apply_tariffs(ui, &reply) {
                                 ui.set_price_error(format!("{e:#}").into());
                             }
+                        });
+                    }
+                    if run.load(Ordering::Relaxed)
+                        && let Ok(Some(reply)) = history.refresh(&mut monitor)
+                    {
+                        let _ = updates.deliver(move |ui, _| {
+                            ui.set_energy_rows(energy::rows(&reply));
                         });
                     }
                     if run.load(Ordering::Relaxed)
@@ -564,23 +558,12 @@ fn main() -> Result<()> {
                 let result = (|| -> Result<ActionResult> {
                     match action {
                         Action::Energy(from, to, zone, period) => {
-                            if device.is_empty()
+                            if history.device.is_empty()
                                 && let Some(recorded) = resolve_recorded_device(&mut monitor)
                             {
-                                device = recorded;
+                                history.device = recorded;
                             }
-                            anyhow::ensure!(
-                                !device.is_empty(),
-                                "No recorded device available for energy history."
-                            );
-                            let unit = ["hour", "day", "week", "month", "year"]
-                                .get(period as usize)
-                                .context("Invalid period")?;
-                            let reply = monitor.call_typed::<EnergyReply>(
-                                "Energy",
-                                json!({"device_id":device,"from_ms":from,"to_ms":to,"timezone":zone,"period":unit}),
-                            )?;
-                            selected_range = Some((from, to, zone, period));
+                            let reply = history.select(&mut monitor, from, to, zone, period)?;
                             Ok(ActionResult::Energy(reply))
                         }
                         Action::Tariff {
@@ -958,6 +941,64 @@ mod tests {
             age_ms: Some(0),
             stale,
         }
+    }
+
+    #[test]
+    fn history_follows_late_writes_then_waits_for_changes() -> Result<()> {
+        use std::{io::BufReader, os::unix::net::UnixListener};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("monitor.sock");
+        let listener = UnixListener::bind(&path)?;
+        let mut monitor = Connection::new(path);
+        let server = std::thread::spawn(move || -> Result<Vec<String>> {
+            let mut stream = BufReader::new(listener.accept()?.0);
+            let mut requests = vec![];
+            while let Some(frame) = railwatch_client::read_frame(&mut stream, 4096)? {
+                let request: serde_json::Value = serde_json::from_slice(&frame)?;
+                let params = &request["parameters"];
+                requests.push(params["device_id"].as_str().unwrap().to_owned());
+                let reply = json!({"parameters": {
+                    "from_ms": params["from_ms"], "to_ms": params["to_ms"],
+                    "timezone": params["timezone"], "basis":"input", "buckets":[]
+                }});
+                railwatch_client::send(stream.get_mut(), &reply)?;
+            }
+            Ok(requests)
+        });
+
+        let mut history = energy::History::default();
+        let mut snapshot = snapshot_reply("a", "one", false).snapshot;
+        snapshot.last_persisted_at_ms = Some(119_000);
+        history.observe(&snapshot);
+        let mut prices = TariffsReply {
+            tariffs: vec![],
+            currency: Some("BRL".into()),
+        };
+        history.update_prices(&prices);
+        history.select(&mut monitor, 60_000, 120_000, "UTC".into(), 0)?;
+        assert!(history.refresh(&mut monitor)?.is_none());
+        for (at, refresh) in [(119_500, true), (120_500, true), (130_000, false)] {
+            snapshot.last_persisted_at_ms = Some(at);
+            history.observe(&snapshot);
+            assert!(!history.update_prices(&prices));
+            assert_eq!(history.refresh(&mut monitor)?.is_some(), refresh);
+        }
+        prices.tariffs.push(railwatch_core::pricing::Tariff {
+            effective_at_ms: 0,
+            microcurrency_per_kwh: 500_000,
+            currency: "BRL".into(),
+        });
+        assert!(history.update_prices(&prices));
+        assert!(history.refresh(&mut monitor)?.is_some());
+        snapshot.started_at_ms += 1;
+        history.observe(&snapshot);
+        assert!(history.refresh(&mut monitor)?.is_some());
+        snapshot.device.as_mut().unwrap().id = "b".into();
+        history.observe(&snapshot);
+        assert!(history.refresh(&mut monitor)?.is_some());
+        drop(monitor);
+        assert_eq!(server.join().unwrap()?, ["a", "a", "a", "a", "a", "b"]);
+        Ok(())
     }
 
     #[test]

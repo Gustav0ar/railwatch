@@ -17,6 +17,7 @@ slint = { version = "=1.17.1", default-features = false, features = ["accessibil
 slint-build = "=1.17.1"
 
 [dev-dependencies]
+tempfile = "3"
 railwatch-hardware = { path = "../../crates/hardware" }
 
 # Keep the GUI independently buildable, including archives nested inside another workspace.

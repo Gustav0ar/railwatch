@@ -45,9 +45,6 @@ struct Args {
     #[arg(long)]
     run_for: Option<u64>,
 }
-extern "C" fn stop(_: libc::c_int) {
-    STOP.store(true, Ordering::Relaxed);
-}
 /// Signal systemd (`Type=notify`) once sockets are bound and workers have started.
 fn notify_ready() {
     let Some(target) = std::env::var_os("NOTIFY_SOCKET") else {
@@ -90,11 +87,8 @@ fn bind(path: &Path, mode: u32) -> Result<UnixListener> {
 }
 fn main() -> Result<()> {
     let a = Args::parse();
-    unsafe {
-        libc::umask(0o077);
-        libc::signal(libc::SIGTERM, stop as *const () as usize);
-        libc::signal(libc::SIGINT, stop as *const () as usize);
-    }
+    let shutdown = runtime::shutdown_socket()?;
+    unsafe { libc::umask(0o077) };
     fs::create_dir_all(&a.runtime_dir)?;
     let meta = fs::symlink_metadata(&a.runtime_dir)?;
     ensure!(
@@ -157,16 +151,15 @@ fn main() -> Result<()> {
         read_path.display(),
         if a.simulate { " (SIMULATED)" } else { "" }
     );
-    while !STOP.load(Ordering::Relaxed) {
-        let mut timeout_ms = 200;
+    loop {
+        let mut timeout_ms = -1;
         if let Some(limit) = a.run_for {
             let limit = Duration::from_secs(limit);
             if started.elapsed() >= limit {
-                STOP.store(true, Ordering::Relaxed);
                 break;
             }
             let remaining = limit.saturating_sub(started.elapsed());
-            timeout_ms = remaining.as_millis().clamp(1, 200) as i32;
+            timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
         }
         let mut fds = [
             libc::pollfd {
@@ -176,6 +169,11 @@ fn main() -> Result<()> {
             },
             libc::pollfd {
                 fd: control.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: shutdown.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -191,6 +189,9 @@ fn main() -> Result<()> {
         if ready == 0 {
             continue;
         }
+        if fds[2].revents != 0 {
+            break;
+        }
         for ((listener, admin, clients, limit), pollfd) in [
             (&read, false, &read_clients, MAX_READ_CLIENTS),
             (&control, true, &control_clients, MAX_CONTROL_CLIENTS),
@@ -201,7 +202,8 @@ fn main() -> Result<()> {
             if pollfd.revents & libc::POLLIN == 0 {
                 continue;
             }
-            loop {
+            // Recheck the shutdown socket even under continuous connection attempts.
+            for _ in 0..limit {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         if clients.load(Ordering::Relaxed) >= limit {
@@ -239,7 +241,11 @@ fn main() -> Result<()> {
             }
         }
     }
+    STOP.store(true, Ordering::Relaxed);
+    // A full queue already wakes the monitor. Unpark storage if it is retrying a write.
+    let _ = service.commands.try_send(runtime::DeviceCommand::Shutdown);
     for worker in rt.workers {
+        worker.thread().unpark();
         worker
             .join()
             .map_err(|_| anyhow::anyhow!("worker panicked"))?;

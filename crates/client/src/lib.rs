@@ -88,7 +88,7 @@ pub struct SamplesReply {
 }
 pub type EvidenceReply = SamplesReply;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct TariffsReply {
     pub tariffs: Vec<Tariff>,
     #[serde(default)]

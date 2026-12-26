@@ -95,6 +95,8 @@ See [architecture](docs/architecture.md) for the dependency diagram and kernel h
 ./scripts/check.sh
 ```
 
+GitHub Actions runs this script on pushes and pull requests. The script also lints the plugin when Noctalia is installed locally.
+
 Tests cover Linux capture decoding, report framing, binary counter edge cases, cost arithmetic, delayed pricing, tariff changes, DST, gaps, restart recovery, incident acknowledgements, permission boundaries and the daemon/CLI connection. Noctalia entry tests run without touching an installed shell. [Validation evidence](docs/validation.md) separates hardware observations from simulator and rendering checks.
 
 The [implementation plan](PLAN.md) records the broader roadmap. Kernel upstreaming means a separate hardware driver, while this userspace daemon retains history, policy, pricing, and desktop integration. The Rust-only requirement also applies to that proposal; required kernel bindings and maintainer acceptance must be established separately. See [kernel handoff](docs/kernel-handoff.md).
