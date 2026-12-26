@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 pub use railwatch_core::{
-    clock::monotonic_ms,
+    clock::{MAX_GAP_MS, monotonic_ms},
     cooling::{ApplyCooling, ApplyDevice},
     model::Snapshot,
 };
@@ -25,7 +25,6 @@ use std::{
 };
 
 pub static STOP: AtomicBool = AtomicBool::new(false);
-pub const MAX_GAP_MS: u64 = 3500;
 const STORAGE_QUEUE_SIZE: usize = 16;
 const MAX_PENDING_EVENTS: usize = 256;
 const MAX_PENDING_EVIDENCE: usize = 2048;

@@ -7,10 +7,10 @@ local historyError = noctalia.state.get("railwatch.history-error")
 local opened = false
 local function label(text, size, color) return ui.label({text = text, color = color or "#ffffff", fontSize = size or 14, maxLines = 3}) end
 local function connector(currents, index)
-    local total, low, high = 0, math.huge, 0
+    local total = 0
     local pins = {}
     for pin, current in ipairs(currents) do
-        total = total + current; low = math.min(low, current); high = math.max(high, current)
+        total = total + current
         table.insert(pins, ui.column({gap = 7, flexGrow = 1}, {
             label(string.format("%.3f A", current / 1000), 14),
             ui.progress({progress = math.min(1, current / 8000), height = 8, fill = "#70b7ff", track = "#272727", radius = 0}),

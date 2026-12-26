@@ -5,6 +5,7 @@ use crate::{
     runtime::{DeviceCommand, Shared},
 };
 use anyhow::{Context, Result, bail, ensure};
+use railwatch_client::IncidentSummary;
 pub use railwatch_client::{INTERFACE, MAX_REQUEST, Request, call, read_frame, send};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -42,7 +43,15 @@ fn limit_default() -> usize {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WatchQuery {
+    #[serde(default)]
+    compact: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IncidentQuery {
+    #[serde(default)]
+    compact: bool,
     #[serde(default)]
     active: bool,
     #[serde(default = "limit_default")]
@@ -98,7 +107,41 @@ pub struct Service {
     pub database: PathBuf,
     pub commands: SyncSender<DeviceCommand>,
 }
+fn summaries(incidents: &[crate::alerts::Incident]) -> Vec<IncidentSummary> {
+    incidents.iter().map(IncidentSummary::from).collect()
+}
+
 impl Service {
+    fn snapshot(&self, compact: bool) -> Value {
+        let s = self.shared.lock().unwrap().clone();
+        let age = s
+            .telemetry
+            .as_ref()
+            .map(|t| crate::runtime::monotonic_ms().saturating_sub(t.monotonic_ms));
+        let stale = !s.connected || age.is_none_or(|a| a > crate::runtime::MAX_GAP_MS);
+        if !compact {
+            return json!({"snapshot":s, "age_ms":age, "stale":stale});
+        }
+        // Keep the Noctalia field paths identical to a full snapshot.
+        json!({
+            "age_ms": age, "stale": stale,
+            "snapshot": {
+                "device": s.device.map(|d| json!({"id":d.id,"model":d.model})),
+                "telemetry": s.telemetry.map(|t| json!({
+                    "session_id":t.session_id, "sequence":t.sequence, "monotonic_ms":t.monotonic_ms,
+                    "power_uw":t.power_uw, "efficiency_millipercent":t.efficiency_millipercent,
+                    "temperature_mc":t.temperature_mc, "fan":{"rpm":t.fan.rpm},
+                    "connector_currents_ma":t.connector_currents_ma,
+                })),
+                "active_incidents": summaries(&s.active_incidents),
+                "storage_error":s.storage_error,
+                "dropped_incident_updates":s.dropped_incident_updates,
+                "dropped_evidence_samples":s.dropped_evidence_samples,
+                "truncated_evidence_windows":s.truncated_evidence_windows,
+            }
+        })
+    }
+
     pub fn dispatch(&self, request: Request, admin: bool) -> Result<Value> {
         ensure!(
             !request.more && !request.oneway,
@@ -128,14 +171,12 @@ impl Service {
         match method {
             "Snapshot" => {
                 let _: Empty = params(p)?;
-                let s = self.shared.lock().unwrap().clone();
-                let age = s
-                    .telemetry
-                    .as_ref()
-                    .map(|t| crate::runtime::monotonic_ms().saturating_sub(t.monotonic_ms));
-                Ok(
-                    json!({"snapshot":s,"age_ms":age,"stale":!s.connected||age.is_none_or(|a|a>3500)}),
-                )
+                Ok(self.snapshot(false))
+            }
+            "ActiveIncidents" => {
+                let _: Empty = params(p)?;
+                let incidents = summaries(&self.shared.lock().unwrap().active_incidents);
+                Ok(json!({"incidents": incidents}))
             }
             "Devices" => {
                 let _: Empty = params(p)?;
@@ -144,9 +185,12 @@ impl Service {
             }
             "Incidents" => {
                 let q: IncidentQuery = params(p)?;
-                Ok(
-                    json!({"incidents":History::reader(&self.database)?.incidents(q.active,q.limit)?}),
-                )
+                let incidents = History::reader(&self.database)?.incidents(q.active, q.limit)?;
+                if q.compact {
+                    Ok(json!({"incidents":summaries(&incidents)}))
+                } else {
+                    Ok(json!({"incidents":incidents}))
+                }
             }
             "Evidence" => {
                 let q: Id = params(p)?;
@@ -281,59 +325,48 @@ impl Service {
         }
     }
 }
+// Move the response into its envelope. json! would deep-copy every sample in the reply.
+fn response(parameters: Value) -> Value {
+    let mut reply = json!({});
+    reply["parameters"] = parameters;
+    reply
+}
+
 pub fn serve_client(mut stream: UnixStream, service: &Service, admin: bool) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
+    let watch = format!("{INTERFACE}.Watch");
     for _ in 0..256 {
         let Some(bytes) = read_frame(&mut reader, MAX_REQUEST)? else {
             return Ok(());
         };
-        let parsed = serde_json::from_slice::<Request>(&bytes);
-        if let Ok(ref r) = parsed {
-            if r.method == format!("{INTERFACE}.Watch") && r.more && !r.oneway {
-                match params::<Empty>(r.parameters.clone()) {
-                    Ok(_) => {
+        let request = serde_json::from_slice::<Request>(&bytes);
+        let result = match request {
+            Ok(r) if r.method == watch && r.more && !r.oneway => {
+                match params::<WatchQuery>(r.parameters) {
+                    Ok(query) => {
                         while !crate::runtime::STOP.load(std::sync::atomic::Ordering::Relaxed) {
-                            let state = service.dispatch(
-                                Request {
-                                    method: format!("{INTERFACE}.Snapshot"),
-                                    parameters: json!({}),
-                                    more: false,
-                                    oneway: false,
-                                },
-                                false,
-                            )?;
-                            send(&mut stream, &json!({"parameters":state,"continues":true}))?;
-                            let until = std::time::Instant::now() + Duration::from_secs(1);
-                            while std::time::Instant::now() < until
-                                && !crate::runtime::STOP.load(std::sync::atomic::Ordering::Relaxed)
-                            {
-                                std::thread::sleep(Duration::from_millis(50));
-                            }
+                            let mut frame = response(service.snapshot(query.compact));
+                            frame["continues"] = Value::Bool(true);
+                            send(&mut stream, &frame)?;
+                            std::thread::sleep(Duration::from_secs(1));
                         }
                         return Ok(());
                     }
-                    Err(e) => {
-                        send(
-                            &mut stream,
-                            &json!({"error":format!("{INTERFACE}.Failed"),"parameters":{"message":format!("{e:#}")}}),
-                        )?;
-                        continue;
-                    }
+                    Err(e) => Err(e),
                 }
             }
-        }
-        let response = match parsed
-            .map_err(anyhow::Error::from)
-            .and_then(|r| service.dispatch(r, admin))
-        {
-            Ok(v) => json!({"parameters":v}),
+            Ok(r) => service.dispatch(r, admin),
+            Err(e) => Err(e.into()),
+        };
+        let reply = match result {
+            Ok(v) => response(v),
             Err(e) => {
                 json!({"error":format!("{INTERFACE}.Failed"),"parameters":{"message":format!("{e:#}")}})
             }
         };
-        send(&mut stream, &response)?;
+        send(&mut stream, &reply)?;
     }
     Ok(())
 }

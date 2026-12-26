@@ -1,4 +1,5 @@
 use railwatch::ipc::{INTERFACE, call, read_frame, send};
+use railwatch_client::{Connection, IncidentSummary, IncidentsReply};
 use serde_json::json;
 use std::{
     io::BufReader,
@@ -276,6 +277,11 @@ fn daemon_cli_durability_faults_and_permissions() {
     );
     assert!(call(&read, "Snapshot", json!({"typo":1})).is_err());
     let before = call(&read, "Snapshot", json!({})).unwrap();
+    let mut client = Connection::new(read.clone());
+    let live: IncidentsReply<IncidentSummary> =
+        client.call_typed("ActiveIncidents", json!({})).unwrap();
+    let acknowledged = live.incidents.iter().find(|i| i.id == id).unwrap();
+    assert!(acknowledged.acknowledged_at_ms.is_some());
     let from = before["snapshot"]["started_at_ms"].as_i64().unwrap() / 60000 * 60000;
     let q = json!({"device_id":"demo-ai1600ts","from_ms":from,"to_ms":from+120000,"period":"hour","timezone":"UTC"});
     let unpriced = call(&read, "Energy", q.clone()).unwrap();
@@ -294,11 +300,14 @@ fn daemon_cli_durability_faults_and_permissions() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert_eq!(String::from_utf8(output.stdout).unwrap().lines().count(), 2);
+    let full = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(full.lines().count(), 2);
+    let first: serde_json::Value = serde_json::from_str(full.lines().next().unwrap()).unwrap();
+    assert!(first["snapshot"]["active_incidents"][0]["trigger_sample"].is_object());
     let output = Command::new(env!("CARGO_BIN_EXE_railwatch"))
         .arg("--runtime-dir")
         .arg(dir.path().join("run"))
-        .args(["plugin-stream", "--count", "2"])
+        .args(["plugin-stream", "--compact", "--count", "2"])
         .output()
         .unwrap();
     assert!(
@@ -312,10 +321,24 @@ fn daemon_cli_durability_faults_and_permissions() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(events.iter().filter(|e| e["kind"] == "snapshot").count(), 2);
-    assert!(
-        events.iter().any(|e| e["kind"] == "history"
-            && e["incidents"]["incidents"].as_array().unwrap().len() == 3)
+    let snapshot = &events[0]["data"]["snapshot"];
+    let telemetry = &snapshot["telemetry"];
+    assert_eq!(
+        snapshot["device"]["model"],
+        before["snapshot"]["device"]["model"]
     );
+    assert_eq!(
+        telemetry["connector_currents_ma"].as_array().unwrap().len(),
+        2
+    );
+    assert!(telemetry["fan"]["rpm"].is_number());
+    assert!(telemetry["session_id"].is_string());
+    assert!(telemetry["power_uw"].is_number());
+    assert_eq!(snapshot["active_incidents"], json!(live.incidents));
+    let history = events.iter().find(|e| e["kind"] == "history").unwrap();
+    let recent = history["incidents"]["incidents"].as_array().unwrap();
+    assert_eq!(recent.len(), 3);
+    assert_eq!(recent[0], json!(acknowledged));
     let mut stream = UnixStream::connect(&read).unwrap();
     send(
         &mut stream,
@@ -401,6 +424,12 @@ fn storage_backlog_keeps_monitoring_and_reads_available_then_recovers() {
         thread::sleep(Duration::from_millis(200));
     };
     assert_eq!(blocked["stale"], false);
+    // Notifications must see incidents that have not yet reached SQLite.
+    let live = call(&socket, "ActiveIncidents", json!({})).unwrap();
+    let summaries: IncidentsReply<IncidentSummary> =
+        serde_json::from_value(json!({"incidents":blocked["snapshot"]["active_incidents"]}))
+            .unwrap();
+    assert_eq!(live["incidents"], json!(summaries.incidents));
     assert!(
         blocked["snapshot"]["telemetry"]["sequence"]
             .as_u64()
@@ -449,7 +478,7 @@ fn persistent_plugin_stream_reconnects_without_restarting_process() {
     let child = Command::new(env!("CARGO_BIN_EXE_railwatch"))
         .arg("--runtime-dir")
         .arg(dir.path().join("run"))
-        .arg("plugin-stream")
+        .args(["plugin-stream", "--compact"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();

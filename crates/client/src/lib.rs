@@ -8,7 +8,7 @@ use railwatch_core::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     time::Duration,
@@ -52,19 +52,41 @@ pub struct EnergyReply {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct IncidentsReply {
-    pub incidents: Vec<Incident>,
+pub struct IncidentsReply<T = Incident> {
+    pub incidents: Vec<T>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct EvidenceReply {
-    pub samples: Vec<Telemetry>,
+/// Desktop lists and notifications don't need the trigger sample or policy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IncidentSummary {
+    pub id: String,
+    pub message: String,
+    pub source: String,
+    pub severity: String,
+    pub started_at_ms: i64,
+    pub recovered_at_ms: Option<i64>,
+    pub acknowledged_at_ms: Option<i64>,
+}
+
+impl From<&Incident> for IncidentSummary {
+    fn from(i: &Incident) -> Self {
+        Self {
+            id: i.id.clone(),
+            message: i.message.clone(),
+            source: i.source.clone(),
+            severity: i.severity.clone(),
+            started_at_ms: i.started_at_ms,
+            recovered_at_ms: i.recovered_at_ms,
+            acknowledged_at_ms: i.acknowledged_at_ms,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SamplesReply {
     pub samples: Vec<Telemetry>,
 }
+pub type EvidenceReply = SamplesReply;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TariffsReply {
@@ -94,9 +116,14 @@ pub fn read_frame(reader: &mut impl BufRead, max: u64) -> Result<Option<Vec<u8>>
     Ok(Some(bytes))
 }
 pub fn send(stream: &mut UnixStream, value: &Value) -> Result<()> {
-    serde_json::to_writer(&mut *stream, value)?;
-    stream.write_all(&[0])?;
-    Ok(())
+    // Batch serde's small writes without allocating a second copy of large history replies.
+    let mut writer = BufWriter::new(stream);
+    serde_json::to_writer(&mut writer, value)?;
+    writer.write_all(&[0])?;
+    let result = writer.flush();
+    // A failed final flush must not retry a control request from BufWriter::drop.
+    let _ = writer.into_parts();
+    Ok(result?)
 }
 
 fn connect(socket: &Path) -> Result<(UnixStream, BufReader<UnixStream>)> {
@@ -136,7 +163,7 @@ fn exchange(
         .map_err(ExchangeError::Transport)?
         .context("daemon closed connection")
         .map_err(ExchangeError::Transport)?;
-    let reply: Value = serde_json::from_slice(&bytes)
+    let mut reply: Value = serde_json::from_slice(&bytes)
         .map_err(anyhow::Error::from)
         .map_err(ExchangeError::Reply)?;
     if let Some(e) = reply.get("error") {
@@ -149,8 +176,8 @@ fn exchange(
         )));
     }
     reply
-        .get("parameters")
-        .cloned()
+        .get_mut("parameters")
+        .map(Value::take)
         .context("missing reply parameters")
         .map_err(ExchangeError::Reply)
 }
@@ -174,6 +201,7 @@ fn is_read_only_method(method: &str) -> bool {
         "Snapshot"
             | "Devices"
             | "Incidents"
+            | "ActiveIncidents"
             | "Evidence"
             | "Samples"
             | "Energy"

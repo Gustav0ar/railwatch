@@ -1,3 +1,6 @@
+/// Maximum sample age for live readings and continuous energy coverage.
+pub const MAX_GAP_MS: u64 = 3_500;
+
 /// CLOCK_BOOTTIME includes suspend, so resuming never integrates the sleep interval.
 pub fn monotonic_ms() -> u64 {
     let mut time = libc::timespec {

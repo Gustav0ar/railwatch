@@ -2,6 +2,7 @@
 use serde_json::json;
 use std::{
     fs,
+    os::fd::AsRawFd,
     path::Path,
     process::{Child, Command, Stdio},
     thread,
@@ -47,7 +48,7 @@ fn cli(dir: &Path, output: Stdio) -> Process {
         Command::new(env!("CARGO_BIN_EXE_railwatch"))
             .arg("--runtime-dir")
             .arg(dir.join("run"))
-            .arg("plugin-stream")
+            .args(["plugin-stream", "--compact"])
             .stdout(output)
             .spawn()
             .unwrap(),
@@ -118,6 +119,9 @@ fn persistent_stream_resource_budget_and_slow_consumer() {
     );
     assert!(cpu < 2., "stream used {cpu:.2}% of one CPU");
     let mut slow = cli(dir.path(), Stdio::piped());
+    // One page fills within the stall window even with compact dashboard events.
+    let pipe = slow.0.stdout.as_ref().unwrap().as_raw_fd();
+    assert!(unsafe { libc::fcntl(pipe, libc::F_SETPIPE_SZ, 4096) } > 0);
     thread::sleep(Duration::from_secs(20));
     let slow_usage = usage(slow.0.id());
     assert!(

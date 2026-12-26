@@ -2,7 +2,7 @@
 use crate::runtime::STOP;
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
-use railwatch_client::{Connection, SnapshotReply};
+use railwatch_client::{Connection, IncidentSummary, IncidentsReply};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -144,13 +144,14 @@ pub fn run(command: NotifyCommand, runtime: &Path) -> Result<()> {
             let mut cooldowns: BTreeMap<String, u64> = BTreeMap::new();
             let mut conn = Connection::new(runtime.join("monitor.sock"));
             while !STOP.load(Ordering::Relaxed) {
-                state.silenced_until_ms = load_silence(&dir);
-                match conn.call_typed::<SnapshotReply>("Snapshot", json!({})) {
+                match conn
+                    .call_typed::<IncidentsReply<IncidentSummary>>("ActiveIncidents", json!({}))
+                {
                     Ok(reply) => {
                         let now = chrono::Utc::now().timestamp_millis();
                         let mono = crate::runtime::monotonic_ms();
                         let mut pending = Vec::new();
-                        for incident in &reply.snapshot.active_incidents {
+                        for incident in &reply.incidents {
                             if incident.acknowledged_at_ms.is_some() {
                                 continue;
                             }
@@ -177,6 +178,7 @@ pub fn run(command: NotifyCommand, runtime: &Path) -> Result<()> {
                                 lines.push(format!("...and {} more", pending.len() - 4));
                             }
                             let message = lines.join("\n");
+                            state.silenced_until_ms = load_silence(&dir);
                             let sound = !silent && now >= state.silenced_until_ms;
                             let title = if critical {
                                 "Railwatch critical alert"
@@ -199,7 +201,7 @@ pub fn run(command: NotifyCommand, runtime: &Path) -> Result<()> {
                                     }
                                     Err(e) => (false, Some(format!("{e:#}"))),
                                 };
-                            // Measure cooldown from actual delivery completion, not pre-Snapshot.
+                            // Measure cooldown from actual delivery completion, not the start of the query.
                             let delivered_at = chrono::Utc::now().timestamp_millis();
                             let delivered_mono = crate::runtime::monotonic_ms();
                             for (id, _, _) in pending {

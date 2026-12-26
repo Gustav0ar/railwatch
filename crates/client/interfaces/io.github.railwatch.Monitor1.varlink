@@ -1,9 +1,13 @@
 # Local API v1. Integer sensor values use SI milli/micro units; timestamps are Unix ms.
 interface io.github.railwatch.Monitor1
 method Snapshot() -> (snapshot: object, age_ms: ?int, stale: bool)
-method Watch() -> (snapshot: object, age_ms: ?int, stale: bool)
+# compact selects the dashboard readings and incident summaries used by Noctalia.
+method Watch(compact: ?bool) -> (snapshot: object, age_ms: ?int, stale: bool)
 method Devices() -> (current: ?object, recorded: []object)
-method Incidents(active: ?bool, limit: ?int) -> (incidents: []object)
+# ActiveIncidents reads live summaries even during a history backlog.
+method ActiveIncidents() -> (incidents: []object)
+# Incidents reads recorded history. compact omits policy, kind, device_id and trigger_sample.
+method Incidents(active: ?bool, limit: ?int, compact: ?bool) -> (incidents: []object)
 method Evidence(id: string) -> (samples: []object)
 method Samples(device_id: string, from_ms: int, to_ms: int, limit: ?int) -> (samples: []object)
 method Energy(device_id: string, from_ms: int, to_ms: int, period: ?string, timezone: ?string) -> (from_ms: int, to_ms: int, timezone: string, basis: string, buckets: []object)

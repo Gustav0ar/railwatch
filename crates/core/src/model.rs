@@ -172,7 +172,7 @@ pub struct RecordedDevice {
     pub last_recorded_ms: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EnergySummary {
     pub period: String,
     pub output_kwh: f64,

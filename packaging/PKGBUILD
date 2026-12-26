@@ -1,7 +1,7 @@
 # Build from a release source archive; no installation is performed by this repository.
 pkgname=railwatch
 pkgver=0.1.0
-pkgrel=3
+pkgrel=4
 pkgdesc='Railwatch telemetry, incidents and electricity costs'
 arch=('x86_64' 'aarch64')
 license=('GPL-2.0-or-later' 'LGPL-2.1-or-later')

@@ -24,8 +24,8 @@ impl fmt::Display for OutputClosed {
 
 impl std::error::Error for OutputClosed {}
 
-fn publish(output: &mut impl Write, event: Value) -> Result<()> {
-    let mut line = serde_json::to_vec(&event)?;
+fn publish(output: &mut impl Write, event: &Value) -> Result<()> {
+    let mut line = serde_json::to_vec(event)?;
     line.push(b'\n');
     let io_result = output.write_all(&line).and_then(|()| output.flush());
     match io_result {
@@ -39,13 +39,14 @@ pub fn stream(
     socket: &Path,
     timezone: &str,
     count: Option<usize>,
+    compact: bool,
     output: &mut impl Write,
 ) -> Result<()> {
     ensure!(count != Some(0), "count must be positive");
     let tz: Tz = timezone.parse()?;
     let mut delivered = 0;
     loop {
-        let result = connected(socket, tz, count, &mut delivered, output);
+        let result = connected(socket, tz, count, compact, &mut delivered, output);
         match result {
             Ok(()) => return Ok(()),
             Err(e) => {
@@ -53,9 +54,10 @@ pub fn stream(
                 if e.is::<OutputClosed>() {
                     return Ok(());
                 }
-                if let Err(pub_err) =
-                    publish(output, json!({"kind":"offline","message":format!("{e:#}")}))
-                {
+                if let Err(pub_err) = publish(
+                    output,
+                    &json!({"kind":"offline","message":format!("{e:#}")}),
+                ) {
                     if pub_err.is::<OutputClosed>() {
                         return Ok(());
                     }
@@ -73,53 +75,66 @@ fn connected(
     socket: &Path,
     tz: Tz,
     count: Option<usize>,
+    compact: bool,
     delivered: &mut usize,
     output: &mut impl Write,
 ) -> Result<()> {
     let mut stream = UnixStream::connect(socket).context("connect to railwatchd")?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let params = if compact {
+        json!({"compact":true})
+    } else {
+        json!({})
+    };
     ipc::send(
         &mut stream,
-        &json!({"method":format!("{INTERFACE}.Watch"),"parameters":{},"more":true}),
+        &json!({"method":format!("{INTERFACE}.Watch"),"parameters":params,"more":true}),
     )?;
     let mut reader = BufReader::new(stream);
     let mut next_history = Instant::now();
     loop {
         let bytes =
             ipc::read_frame(&mut reader, 4 * 1024 * 1024)?.context("railwatchd disconnected")?;
-        let reply: Value = serde_json::from_slice(&bytes)?;
+        let mut reply: Value = serde_json::from_slice(&bytes)?;
         ensure!(reply.get("error").is_none(), "daemon error: {reply}");
-        let mut data = reply.get("parameters").context("missing snapshot")?.clone();
+        let data = reply.get_mut("parameters").context("missing snapshot")?;
         if let Some(captured) = data["snapshot"]["telemetry"]["monotonic_ms"].as_u64() {
             let age = crate::runtime::monotonic_ms().saturating_sub(captured);
             data["age_ms"] = json!(age);
-            if age > 3500 {
+            if age > crate::runtime::MAX_GAP_MS {
                 data["stale"] = json!(true);
             }
         }
-        publish(output, json!({"kind":"snapshot","data":data}))?;
+        let mut event = json!({"kind":"snapshot"});
+        event["data"] = data.take();
+        publish(output, &event)?;
         *delivered += 1;
         if Instant::now() >= next_history {
-            next_history = Instant::now() + Duration::from_secs(15);
-            if let Some(device) = data["snapshot"]["device"]["id"].as_str() {
+            if let Some(device) = event["data"]["snapshot"]["device"]["id"].as_str() {
+                next_history = Instant::now() + Duration::from_secs(15);
                 let result = (|| -> Result<Value> {
-                    let now = Utc::now().with_timezone(&tz);
-                    let (start, _) = crate::calendar::today(now.with_timezone(&Utc), tz)?;
+                    let now = Utc::now();
+                    let (start, _) = crate::calendar::today(now, tz)?;
                     let end = now.timestamp_millis() / 60_000 * 60_000 + 60_000;
                     let energy = ipc::call(
                         socket,
                         "Energy",
                         json!({"device_id":device,"from_ms":start,"to_ms":end,"period":"day","timezone":tz.name()}),
                     )?;
-                    let incidents = ipc::call(socket, "Incidents", json!({"limit":10}))?;
+                    let query = if compact {
+                        json!({"limit":4,"compact":true})
+                    } else {
+                        json!({"limit":10})
+                    };
+                    let incidents = ipc::call(socket, "Incidents", query)?;
                     Ok(json!({"kind":"history","energy":energy,"incidents":incidents}))
                 })();
                 match result {
-                    Ok(event) => publish(output, event)?,
+                    Ok(event) => publish(output, &event)?,
                     Err(e) => publish(
                         output,
-                        json!({"kind":"history_error","message":format!("{e:#}")}),
+                        &json!({"kind":"history_error","message":format!("{e:#}")}),
                     )?,
                 }
             }
@@ -150,7 +165,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.sock");
         let mut writer = BrokenPipeWriter;
-        assert!(stream(&missing, "UTC", Some(1), &mut writer).is_ok());
+        assert!(stream(&missing, "UTC", Some(1), false, &mut writer).is_ok());
     }
 
     #[test]
@@ -163,7 +178,7 @@ mod tests {
             drop(conn);
         });
         let mut out = Vec::new();
-        let err = stream(&sock, "UTC", Some(1), &mut out);
+        let err = stream(&sock, "UTC", Some(1), false, &mut out);
         peer.join().unwrap();
         assert!(err.is_err());
         let line: Value = serde_json::from_slice(&out).unwrap();

@@ -8,7 +8,7 @@ pub use railwatch_core::{
     pricing::{Tariff, parse_price},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::HashMap, path::Path};
 const MAX_SUMMARY_BUCKETS: usize = 10_000;
 const MAX_TARIFFS: i64 = 4096;
 
@@ -126,15 +126,7 @@ impl History {
     }
 
     pub fn record(&mut self, sample: &Telemetry, max_gap_ms: u64) -> Result<()> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let inserted = Self::record_in(&tx, &self.previous, sample, max_gap_ms)?;
-        tx.commit()?;
-        if inserted {
-            self.previous = Some(sample.clone());
-        }
-        Ok(())
+        self.record_batch(sample, max_gap_ms, &[], &[], false)
     }
 
     /// Persist a telemetry sample, incident transitions, evidence, and optional pruning atomically.
@@ -239,8 +231,18 @@ impl History {
         let currency = self
             .currency()?
             .context("Choose the global currency before adding prices.")?;
+        // The date-only editor must preserve a CLI price's time when editing its amount.
+        let effective_at_ms = match original {
+            Some(old)
+                if DateTime::from_timestamp_millis(old.effective_at_ms)
+                    .is_some_and(|t| t.with_timezone(&timezone).date_naive() == date) =>
+            {
+                old.effective_at_ms
+            }
+            _ => railwatch_core::calendar::start_of_day(date, timezone)?,
+        };
         let tariff = Tariff {
-            effective_at_ms: railwatch_core::calendar::start_of_day(date, timezone)?,
+            effective_at_ms,
             microcurrency_per_kwh: rate,
             currency,
         };
@@ -374,8 +376,22 @@ impl History {
         );
         let tz: Tz = timezone.parse()?;
         let tariffs = self.tariffs()?;
-        let mut buckets: BTreeMap<String, (EnergySummary, i128, i128, i128)> = BTreeMap::new();
-        let mut stmt=self.connection.prepare("SELECT minute_ms,output_uj,input_uj,observed_ms,input_observed_ms FROM energy WHERE device=?1 AND minute_ms>=?2 AND minute_ms<?3 ORDER BY minute_ms")?;
+        // Group in local time, retaining the offset for repeated hours. Format once per bucket.
+        #[derive(Hash, PartialEq, Eq)]
+        enum Period {
+            Hour(chrono::NaiveDate, u32, chrono::FixedOffset),
+            Day(chrono::NaiveDate),
+            Week(chrono::IsoWeek),
+            Month(i32, u32),
+            Year(i32),
+        }
+        let mut buckets = HashMap::new();
+        let mut rates = tariffs.iter().peekable();
+        let mut current_rate = None;
+        let mut stmt = self.connection.prepare(
+            "SELECT minute_ms,output_uj,input_uj,observed_ms,input_observed_ms
+             FROM energy WHERE device=?1 AND minute_ms>=?2 AND minute_ms<?3 ORDER BY minute_ms",
+        )?;
         let rows = stmt.query_map(params![device, from, to], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -391,45 +407,53 @@ impl History {
                 .ok_or_else(|| anyhow::anyhow!("invalid stored timestamp"))?
                 .with_timezone(&tz);
             let key = match period {
-                "hour" => format!("{}T{:02}:00{}", t.date_naive(), t.hour(), t.format("%:z")),
-                "day" => t.date_naive().to_string(),
-                "week" => format!("{}-W{:02}", t.iso_week().year(), t.iso_week().week()),
-                "month" => format!("{}-{:02}", t.year(), t.month()),
-                "year" => t.year().to_string(),
+                "hour" => Period::Hour(t.date_naive(), t.hour(), chrono::Offset::fix(t.offset())),
+                "day" => Period::Day(t.date_naive()),
+                "week" => Period::Week(t.iso_week()),
+                "month" => Period::Month(t.year(), t.month()),
+                "year" => Period::Year(t.year()),
                 _ => unreachable!(),
             };
             ensure!(
                 buckets.len() < MAX_SUMMARY_BUCKETS || buckets.contains_key(&key),
                 "energy query exceeds {MAX_SUMMARY_BUCKETS} periods; choose a shorter range or a larger period"
             );
-            let (s, output_uj, input_uj, cost) = buckets.entry(key.clone()).or_insert((
-                EnergySummary {
-                    period: key,
-                    output_kwh: 0.0,
-                    estimated_input_kwh: 0.0,
-                    output_observed_ms: 0,
-                    input_observed_ms: 0,
-                    priced_observed_ms: 0,
-                    cost: None,
-                    currency: None,
-                    incomplete_pricing: false,
-                },
-                0,
-                0,
-                0,
-            ));
+            let (s, output_uj, input_uj, cost) = buckets.entry(key).or_insert_with_key(|key| {
+                (
+                    EnergySummary {
+                        period: match key {
+                            Period::Hour(date, hour, _) => {
+                                format!("{date}T{hour:02}:00{}", t.format("%:z"))
+                            }
+                            Period::Day(date) => date.to_string(),
+                            Period::Week(week) => format!("{}-W{:02}", week.year(), week.week()),
+                            Period::Month(year, month) => format!("{year}-{month:02}"),
+                            Period::Year(year) => year.to_string(),
+                        },
+                        ..Default::default()
+                    },
+                    0i128,
+                    0i128,
+                    0i128,
+                )
+            });
             *output_uj += i128::from(output);
             *input_uj += i128::from(input);
             s.output_observed_ms += observed;
             s.input_observed_ms += input_observed;
-            let rate_index = tariffs.partition_point(|r| r.effective_at_ms <= at);
-            if let Some(rate) = rate_index.checked_sub(1).map(|i| &tariffs[i]) {
+            // Both queries are chronological, so each tariff is visited only once.
+            while rates.peek().is_some_and(|rate| rate.effective_at_ms <= at) {
+                current_rate = rates.next();
+            }
+            if let Some(rate) = current_rate {
                 *cost += i128::from(input) * i128::from(rate.microcurrency_per_kwh);
-                s.currency = Some(rate.currency.clone());
+                if s.currency.as_ref() != Some(&rate.currency) {
+                    s.currency = Some(rate.currency.clone());
+                }
                 s.priced_observed_ms += input_observed;
             }
         }
-        Ok(buckets
+        let mut summaries: Vec<_> = buckets
             .into_values()
             .map(|(mut s, output_uj, input_uj, n)| {
                 s.output_kwh = output_uj as f64 / 3_600_000_000_000.0;
@@ -441,7 +465,9 @@ impl History {
                 }
                 s
             })
-            .collect())
+            .collect();
+        summaries.sort_unstable_by(|a, b| a.period.cmp(&b.period));
+        Ok(summaries)
     }
 
     pub fn samples(
@@ -475,9 +501,6 @@ impl History {
     fn upsert_incident_in(conn: &Connection, i: &crate::alerts::Incident) -> Result<()> {
         conn.execute("INSERT INTO incidents VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET end_ms=excluded.end_ms,json=excluded.json",params![i.id,i.device_id,i.kind,i.started_at_ms,i.recovered_at_ms,i.acknowledged_at_ms,serde_json::to_string(i)?])?;
         Ok(())
-    }
-    pub fn upsert_incident(&self, i: &crate::alerts::Incident) -> Result<()> {
-        Self::upsert_incident_in(&self.connection, i)
     }
     pub fn incidents(&self, active: bool, limit: usize) -> Result<Vec<crate::alerts::Incident>> {
         ensure!(
@@ -520,9 +543,6 @@ impl History {
             params![id, sample.captured_at_ms, serde_json::to_string(sample)?],
         )?;
         Ok(())
-    }
-    pub fn record_evidence(&self, id: &str, sample: &Telemetry) -> Result<()> {
-        Self::record_evidence_in(&self.connection, id, sample)
     }
     pub fn policy(&self) -> Result<(u64, crate::alerts::Policy)> {
         let p: Option<String> = self
@@ -649,6 +669,28 @@ mod tests {
                 .as_deref(),
             Some("0.750000")
         );
+    }
+    #[test]
+    fn editing_a_timed_price_preserves_its_start_on_the_same_local_date() {
+        let mut h = History::open(Path::new(":memory:")).unwrap();
+        let original = Tariff {
+            effective_at_ms: 1_800_000,
+            microcurrency_per_kwh: 1_000_000,
+            currency: "BRL".into(),
+        };
+        h.set_tariff(&original, false).unwrap();
+        h.record(&sample(0, 1), 3_600_000).unwrap();
+        h.record(&sample(3_600_000, 2), 3_600_000).unwrap();
+
+        let zone = "America/Sao_Paulo".parse().unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(1969, 12, 31).unwrap();
+        let edited = h
+            .save_daily_tariff(date, zone, 2_000_000, Some(&original))
+            .unwrap();
+        assert_eq!(edited.effective_at_ms, original.effective_at_ms);
+        let rows = h.summary("test", 0, 3_600_000, "hour", "UTC").unwrap();
+        assert_eq!(rows[0].priced_observed_ms, 1_800_000);
+        assert_eq!(rows[0].cost.as_deref(), Some("0.500000"));
     }
     #[test]
     fn daily_prices_reject_collisions_and_stale_edits_without_losing_history() {

@@ -4,7 +4,7 @@ use chrono_tz::Tz;
 use clap::Parser;
 use railwatch_client::{
     Connection, CoolingReply, CurrencyReply, DevicesReply, EnergyReply, EvidenceReply,
-    IncidentsReply, SamplesReply, SnapshotReply, TariffsReply, call, call_typed,
+    IncidentSummary, IncidentsReply, SamplesReply, SnapshotReply, TariffsReply, call, call_typed,
 };
 use railwatch_core::{
     cooling::{ApplyCooling, ApplyDevice, CoolingConfiguration, DeviceAction},
@@ -76,7 +76,7 @@ enum ActionResult {
     DeviceProtection(CoolingConfiguration),
     DeviceBuzzer(CoolingConfiguration),
     DeviceSave(CoolingConfiguration),
-    Incidents(IncidentsReply),
+    Incidents(IncidentsReply<IncidentSummary>),
     Evidence(EvidenceReply),
     Exported(PathBuf),
 }
@@ -173,7 +173,7 @@ fn update_ui(
         .telemetry
         .as_ref()
         .map(|t| railwatch_core::clock::monotonic_ms().saturating_sub(t.monotonic_ms));
-    let stale = reply.stale || age.is_none_or(|age| age > 3500);
+    let stale = reply.stale || age.is_none_or(|age| age > railwatch_core::clock::MAX_GAP_MS);
     ui.set_device_name(
         s.device
             .as_ref()
@@ -295,7 +295,11 @@ fn update_ui(
     ]));
 }
 
-fn incident_rows(reply: &IncidentsReply, zone: Tz) -> ModelRc<IncidentRow> {
+fn recent_incidents(monitor: &mut Connection) -> Result<IncidentsReply<IncidentSummary>> {
+    monitor.call_typed("Incidents", json!({"limit":50,"compact":true}))
+}
+
+fn incident_rows(reply: &IncidentsReply<IncidentSummary>, zone: Tz) -> ModelRc<IncidentRow> {
     ModelRc::new(VecModel::from(
         reply
             .incidents
@@ -345,45 +349,44 @@ fn bind_actions(ui: &App, cooling_state: cooling::SharedCooling, tx: mpsc::SyncS
     });
 }
 
-fn push_graph_point(
-    graph: &mut Vec<f32>,
-    last_seq: &mut Option<(String, u64)>,
-    last_session: &mut Option<String>,
-    last_stale: &mut bool,
-    reply: &SnapshotReply,
-) {
-    if reply.stale {
-        if !*last_stale {
-            graph.push(-1.);
-            if graph.len() > 180 {
-                graph.remove(0);
+#[derive(Default)]
+struct PowerGraph {
+    values: Vec<f32>,
+    last: Option<(String, u64)>,
+}
+
+impl PowerGraph {
+    fn push(&mut self, watts: f32) {
+        self.values.push(watts);
+        if self.values.len() > 180 {
+            self.values.remove(0);
+        }
+    }
+
+    fn gap(&mut self) {
+        if self.values.last() != Some(&-1.) {
+            self.push(-1.);
+        }
+        self.last = None;
+    }
+
+    fn observe(&mut self, reply: &SnapshotReply) {
+        if reply.stale {
+            self.gap();
+            return;
+        }
+        let Some(t) = &reply.snapshot.telemetry else {
+            return;
+        };
+        if let Some((session, sequence)) = &self.last {
+            if session != &t.session_id {
+                self.gap();
+            } else if *sequence == t.sequence {
+                return;
             }
-            *last_stale = true;
         }
-        return;
-    }
-    let Some(t) = reply.snapshot.telemetry.as_ref() else {
-        return;
-    };
-    let seq = Some((t.session_id.clone(), t.sequence));
-    if last_session
-        .as_deref()
-        .is_some_and(|prev| prev != t.session_id)
-        && !*last_stale
-    {
-        graph.push(-1.);
-        if graph.len() > 180 {
-            graph.remove(0);
-        }
-    }
-    if seq != *last_seq || *last_stale {
-        graph.push(t.power_uw as f32 / 1e6);
-        if graph.len() > 180 {
-            graph.remove(0);
-        }
-        *last_seq = seq;
-        *last_session = Some(t.session_id.clone());
-        *last_stale = false;
+        self.push(t.power_uw as f32 / 1e6);
+        self.last = Some((t.session_id.clone(), t.sequence));
     }
 }
 
@@ -446,14 +449,11 @@ fn main() -> Result<()> {
     let worker = std::thread::spawn(move || {
         let socket = args.runtime_dir.join("monitor.sock");
         let control = args.runtime_dir.join("control.sock");
-        let mut monitor = Connection::new(socket.clone());
-        let mut graph = vec![];
+        let mut monitor = Connection::new(socket);
+        let mut graph = PowerGraph::default();
         let mut device = String::new();
-        let mut last_seq: Option<(String, u64)> = None;
-        let mut last_session: Option<String> = None;
-        let mut last_stale = false;
         let mut next = Instant::now();
-        let mut energy_tick = 0;
+        let mut energy_tick = 0u8;
         let mut selected_range: Option<(i64, i64, String, i32)> = None;
         while run.load(Ordering::Relaxed) {
             if Instant::now() >= next {
@@ -463,26 +463,14 @@ fn main() -> Result<()> {
                         if let Some(live) = reply.snapshot.device.as_ref() {
                             device = live.id.clone();
                         }
-                        push_graph_point(
-                            &mut graph,
-                            &mut last_seq,
-                            &mut last_session,
-                            &mut last_stale,
-                            &reply,
-                        );
-                        let g = graph.clone();
+                        graph.observe(&reply);
+                        let g = graph.values.clone();
                         let _ = updates.deliver(move |ui, cooling| {
                             update_ui(ui, cooling, &reply, &g);
                         });
                     }
                     Err(e) => {
-                        if !last_stale {
-                            graph.push(-1.);
-                            if graph.len() > 180 {
-                                graph.remove(0);
-                            }
-                            last_stale = true;
-                        }
+                        graph.gap();
                         let message = format!("Cannot connect to railwatchd: {e:#}");
                         let _ = updates.deliver(move |ui, _| {
                             ui.set_stale(true);
@@ -490,14 +478,15 @@ fn main() -> Result<()> {
                         });
                     }
                 }
-                if energy_tick % 10 == 0 && run.load(Ordering::Relaxed) {
+                if energy_tick == 0 && run.load(Ordering::Relaxed) {
                     if device.is_empty()
                         && let Some(recorded) = resolve_recorded_device(&mut monitor)
                     {
                         device = recorded;
                     }
                     let now = chrono::Utc::now();
-                    if let Ok((day_start, day_end)) = railwatch_core::calendar::today(now, timezone)
+                    let today = railwatch_core::calendar::today(now, timezone).ok();
+                    if let Some((day_start, day_end)) = today
                         && let (Ok(from_text), Ok(to_text)) = (
                             localization::current().instant(day_start, timezone, true),
                             localization::current().instant(day_end, timezone, true),
@@ -512,7 +501,7 @@ fn main() -> Result<()> {
                         }
                     }
                     if !device.is_empty() {
-                        let start = railwatch_core::calendar::today(now, timezone)
+                        let start = today
                             .map(|(start, _)| start)
                             .unwrap_or(now.timestamp_millis() / 60000 * 60000);
                         let end = now.timestamp_millis() / 60000 * 60000 + 60000;
@@ -550,8 +539,7 @@ fn main() -> Result<()> {
                         });
                     }
                     if run.load(Ordering::Relaxed)
-                        && let Ok(reply) =
-                            monitor.call_typed::<IncidentsReply>("Incidents", json!({"limit":50}))
+                        && let Ok(reply) = recent_incidents(&mut monitor)
                     {
                         let _ = updates.deliver(move |ui, _| {
                             let zone = ui.get_timezone().parse::<Tz>().unwrap_or(chrono_tz::UTC);
@@ -559,9 +547,9 @@ fn main() -> Result<()> {
                         });
                     }
                 }
-                energy_tick += 1;
+                energy_tick = (energy_tick + 1) % 10;
             }
-            if let Ok(action) = rx.recv_timeout(Duration::from_millis(50)) {
+            if let Ok(action) = rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
                 let energy_action = matches!(&action, Action::Energy(..));
                 let cooling_mutation =
                     matches!(&action, Action::ApplyCooling(_) | Action::ApplyDevice(_));
@@ -655,14 +643,10 @@ fn main() -> Result<()> {
                         }
                         Action::Acknowledge(id) => {
                             call(&control, "Acknowledge", json!({"id":id}))?;
-                            let reply = monitor
-                                .call_typed::<IncidentsReply>("Incidents", json!({"limit":50}))?;
-                            Ok(ActionResult::Incidents(reply))
+                            recent_incidents(&mut monitor).map(ActionResult::Incidents)
                         }
                         Action::Incidents => {
-                            let reply = monitor
-                                .call_typed::<IncidentsReply>("Incidents", json!({"limit":50}))?;
-                            Ok(ActionResult::Incidents(reply))
+                            recent_incidents(&mut monitor).map(ActionResult::Incidents)
                         }
                         Action::Evidence(id) => {
                             let reply = monitor
@@ -832,6 +816,7 @@ fn main() -> Result<()> {
     });
     let outcome = ui.run();
     running.store(false, Ordering::Relaxed);
+    drop(ui); // Release the action senders and wake the worker if it is idle.
     *updates_rx.lock().unwrap() = None;
     worker
         .join()
@@ -910,7 +895,7 @@ fn screenshot(path: PathBuf, runtime: PathBuf, page: i32, zone: &str) -> Result<
     let tariffs: TariffsReply = monitor.call_typed("Tariffs", json!({}))?;
     energy::apply_tariffs(&ui, &tariffs)?;
     energy::apply_today(&ui, &today, None);
-    let incidents: IncidentsReply = monitor.call_typed("Incidents", json!({"limit":50}))?;
+    let incidents = recent_incidents(&mut monitor)?;
     ui.set_incidents(incident_rows(&incidents, timezone));
     ui.show()?;
     let mut pixels = vec![slint::Rgb8Pixel::default(); 1220 * 850];
@@ -1321,33 +1306,14 @@ mod tests {
         );
         assert_eq!(app.get_from().as_str(), "manual-edit");
         // Stale repeat of the same sample must insert a graph gap before the next session.
-        let mut graph = vec![];
-        let mut last_seq = None;
-        let mut last_session = None;
-        let mut last_stale = false;
-        push_graph_point(
-            &mut graph,
-            &mut last_seq,
-            &mut last_session,
-            &mut last_stale,
-            &snapshot_reply("demo", "s1", false),
-        );
-        push_graph_point(
-            &mut graph,
-            &mut last_seq,
-            &mut last_session,
-            &mut last_stale,
-            &snapshot_reply("demo", "s1", true),
-        );
-        push_graph_point(
-            &mut graph,
-            &mut last_seq,
-            &mut last_session,
-            &mut last_stale,
-            &snapshot_reply("demo", "s2", false),
-        );
-        assert_eq!(graph.len(), 3);
-        assert!(graph[0] > 0. && graph[1] < 0. && graph[2] > 0.);
+        let mut graph = PowerGraph::default();
+        graph.observe(&snapshot_reply("demo", "s1", false));
+        graph.observe(&snapshot_reply("demo", "s1", false));
+        graph.observe(&snapshot_reply("demo", "s1", true));
+        graph.gap();
+        graph.observe(&snapshot_reply("demo", "s2", false));
+        assert_eq!(graph.values.len(), 3);
+        assert!(graph.values[0] > 0. && graph.values[1] < 0. && graph.values[2] > 0.);
         let l = energy::locale();
         app.invoke_query_energy(
             format!(

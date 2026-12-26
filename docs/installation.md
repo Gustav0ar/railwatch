@@ -33,7 +33,7 @@ systemctl --user enable --now railwatch-notify.service
 railwatch notify test
 ```
 
-A successful player exit verifies the playback path, not that a muted output was audible. The notifier records failed delivery attempts in `$XDG_STATE_HOME/railwatch/notifications.json`.
+A successful player exit verifies the playback path, not that a muted output was audible. The notifier reads active incident summaries from the daemon's live cache, including alerts awaiting storage. It records failed delivery attempts in `$XDG_STATE_HOME/railwatch/notifications.json`.
 
 ## GUI
 
@@ -43,7 +43,7 @@ Build `clients/gui` and install its binary as `/usr/bin/railwatch-gui`. Install 
 
 The plugin targets Noctalia v5's Luau API 9. For a separate development shell configuration, add `clients/noctalia` as a path source and enable `gustav0ar/railwatch`. For the installed shell, use Noctalia's documented source management workflow after reviewing the plugin.
 
-The service entry maintains the connection. Add the `summary` widget to the desired bar. Clicking it opens the connector panel. The GUI handles detailed history, acknowledgements and pricing. Set `RAILWATCH_RUNTIME_DIR` in the shell's environment only when using development sockets.
+On upgrade, restart `railwatchd.service` first, then the user service `railwatch-notify.service`. Refresh the Railwatch plugin source and reload its service. Plugin 0.1.2 uses the compact stream from the matching CLI and daemon. Add the `summary` widget to the desired bar. Clicking it opens the connector panel. The GUI handles detailed history, acknowledgements and pricing. Set `RAILWATCH_RUNTIME_DIR` in the shell's environment only when using development sockets.
 
 Both clients default to the system time zone. The GUI and `plugin-stream` accept `--timezone` to override it. Calendar boundaries follow that zone's clock changes.
 

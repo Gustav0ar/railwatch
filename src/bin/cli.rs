@@ -55,6 +55,9 @@ impl Period {
 enum Command {
     /// Persistent JSON event stream for Noctalia, including energy and incidents.
     PluginStream {
+        /// Send just the dashboard readings and four most recent incident summaries.
+        #[arg(long)]
+        compact: bool,
         #[arg(long)]
         count: Option<usize>,
         #[arg(long)]
@@ -244,12 +247,17 @@ fn main() -> Result<()> {
     let monitor = c.runtime_dir.join("monitor.sock");
     let control = c.runtime_dir.join("control.sock");
     let result = match c.command {
-        Command::PluginStream { count, timezone } => {
+        Command::PluginStream {
+            count,
+            timezone,
+            compact,
+        } => {
             let timezone = railwatch::calendar::timezone(timezone.as_deref())?;
             railwatch::plugin::stream(
                 &monitor,
                 timezone.name(),
                 count,
+                compact,
                 &mut std::io::stdout().lock(),
             )?;
             return Ok(());
