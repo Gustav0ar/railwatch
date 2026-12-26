@@ -1,7 +1,7 @@
 # Build from a release source archive; no installation is performed by this repository.
 pkgname=railwatch
 pkgver=0.1.0
-pkgrel=5
+pkgrel=6
 pkgdesc='Railwatch telemetry, incidents and electricity costs'
 arch=('x86_64' 'aarch64')
 license=('GPL-2.0-or-later' 'LGPL-2.1-or-later')
@@ -14,6 +14,17 @@ source=("railwatch-$pkgver.tar.gz")
 sha256sums=('SKIP')
 build() {
   cd "$srcdir/railwatch-$pkgver"
+  # Keep local paths out of Rust diagnostics. Cargo's encoded flags allow spaces in paths.
+  local remap=(
+    "--remap-path-prefix=$PWD=/usr/src/$pkgname"
+    "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/usr/src/cargo"
+    "--remap-path-prefix=$(rustc --print sysroot)/lib/rustlib/src/rust=/usr/src/rust"
+  )
+  local -a makepkg_flags
+  read -r -a makepkg_flags <<< "${RUSTFLAGS:-}"
+  local IFS=$'\x1f'
+  local flags=${CARGO_ENCODED_RUSTFLAGS:-${makepkg_flags[*]}}
+  export CARGO_ENCODED_RUSTFLAGS="${remap[*]}${flags:+$IFS$flags}"
   cargo build --release --locked
   cargo build --release --locked --manifest-path clients/gui/Cargo.toml
 }

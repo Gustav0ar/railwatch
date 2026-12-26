@@ -59,7 +59,9 @@ A labeled desktop notification and one-second warning tone were sent through `no
 
 Systemd's offline verifier accepted copies of the service definitions with executable paths pointing to the development binaries. Installed service validation followed on the daily-driver system, as recorded below.
 
-The Arch package was built locally with `makepkg`, including its daemon/CLI integration and native GUI checks. The recipe includes all three binaries and the Noctalia source. CachyOS's default GCC LTO produced incompatible bundled SQLite objects on the first build; the package-specific `!lto` setting fixed the link. A source archive SHA-256 was verified before the successful build. The local package retains a build-path reference in the GUI; it is a development artifact rather than a reproducible public release.
+The Arch package was built locally with `makepkg`, including its daemon/CLI integration and native GUI checks. The recipe includes all three binaries and the Noctalia source. CachyOS's default GCC LTO produced incompatible bundled SQLite objects on the first build. The package-specific `!lto` setting fixed the link. A source archive SHA-256 was verified before the successful build.
+
+Earlier GUI builds embedded the local build directory in Rust diagnostics. Starting with `0.1.0-6`, the Arch recipe maps project, Cargo and Rust source paths to stable locations under `/usr/src`. This change does not establish byte-for-byte reproducibility.
 
 ## Installed system
 
